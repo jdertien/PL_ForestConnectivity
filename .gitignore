@@ -21,6 +21,9 @@
 # RStudio files
 .Rproj.user/
 
+#Other directories
+results/data/raw_data
+
 # produced vignettes
 vignettes/*.html
 vignettes/*.pdf
