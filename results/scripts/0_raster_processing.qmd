@@ -1,16 +1,14 @@
 ---
-title: "Raster Processing"
+title: "Raw Data Processing"
 format: html
 editor: visual
 ---
 
-## PL Forest Connectivity: Pre-processing
+## Forest Connectivity of Poland: Pre-processing
 
-Quarto enables you to weave together content and executable code into a finished document. To learn more about Quarto see <https://quarto.org>.
+Original data includes high resolution sub-parcel level information on forest tracts within Poland. Data is large (\> 2.61 mil rows) and includes spatial vectors (polygons) and csv files with additional landscape information. The data required joining, cleaning, and sorting.
 
-## Running Code
-
-When you click the **Render** button a document will be generated that includes both content and the output of embedded code. You can embed code like this:
+### Forest Data Cleaning
 
 ```{r message=FALSE}
 
@@ -141,7 +139,7 @@ remove_fields = unlist(lapply(duplicate_fields, function(x) x[-1]),
 forest_joined = forest_joined %>%
   dplyr::select(-dplyr::all_of(remove_fields))
 
-
+#Removing unecessary or undetected duplicate fields 
 forest_edit = forest_joined |>
   select(!(area_type_cd:site_type_cd)) |>
   select(!(stand_struct_cd:rotation_age)) |>
@@ -174,7 +172,9 @@ forest_res = forest_edit |>
 forest_res1000 = forest_res[1:1000,]
 ```
 
-Polygon manipulation to calculate contiguous patch size and 
+### Polygon Manipulation for Patch Metrics
+
+Dissolving of forest polygons in close proximity in order to better calculate contiguous patch size and patch metrics.
 
 ```{r}
 parallel_patch_regions = function(g, gap_m = 75, workers = 5,
@@ -210,12 +210,10 @@ parallel_patch_regions = function(g, gap_m = 75, workers = 5,
   )
 }
 
-
+#Set proximity distance for dissolving polygons
 gap_m = 40
-forest_res100k = forest_res[1:100000,]
 
-
-# Work with geometry only, in a projected CRS with metre units
+# Work with geometry only, in a projected CRS with meter units
 forest_geom = forest_res %>%
   st_transform(3035) %>%
   st_geometry() %>%
@@ -246,7 +244,7 @@ forest_patches40 = forest_parts %>%
 
 # Patch area, perimeter, and edge-to-area ratio
 forest_patches40$patch_area_ha =
-  as.numeric(st_area(forest_patches)) / 10000
+  as.numeric(st_area(forest_patches40)) / 10000
 
 forest_patches40$edge_m =
   as.numeric(st_length(st_boundary(st_geometry(forest_patches40))))
@@ -254,7 +252,7 @@ forest_patches40$edge_m =
 forest_patches40$edge_m_per_ha =
   forest_patches40$edge_m / forest_patches40$patch_area_ha
 
-write_sf(forest_patches40, file.path(rawdir, "forest_patchesfull.gpkg"))
+write_sf(forest_patches40, file.path(rawdir, "forest_patches40mfull.gpkg"))
 
 ```
 
@@ -264,4 +262,3 @@ write_sf(forest_patches40, file.path(rawdir, "forest_patchesfull.gpkg"))
 # Use forest_geom created in the earlier code
 
 ```
-
