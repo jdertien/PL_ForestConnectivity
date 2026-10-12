@@ -1,0 +1,336 @@
+---
+title: "Raw Data Processing"
+format: html
+editor: visual
+---
+
+## Forest Connectivity of Poland: Pre-processing
+
+Original data includes high resolution sub-parcel level information on forest tracts within Poland. Data is large (\> 2.61 mil rows) and includes spatial vectors (polygons) and csv files with additional landscape information. The data required joining, cleaning, and sorting.
+
+### Forest Data Cleaning
+
+```{r message=FALSE}
+
+library(here)
+library(terra)
+library(sf)
+library(readr)
+library(dplyr)
+library(digest)
+
+rawdir = here("results","data", "raw_data")
+forest = st_read(file.path(rawdir, "bdl_g_subarea_2023.gpkg"))
+csv = read_csv(file.path(rawdir, "full_data.csv"))
+
+
+#Isolate potential master key and inspect for issues
+csv_id = trimws(as.character(csv$adress_for))
+gpkg_id = trimws(as.character(forest$adr_for))
+
+valid_csv = !is.na(csv_id) & nzchar(csv_id)
+valid_gpkg = !is.na(gpkg_id) & nzchar(gpkg_id)
+
+# Check missing and duplicated IDs
+df = data.frame(
+  dataset = c("CSV", "GPKG"),
+  rows = c(length(csv_id), length(gpkg_id)),
+  missing_ID = c(sum(!valid_csv), sum(!valid_gpkg)),
+  duplicate_ID = c(sum(duplicated(csv_id[valid_csv])),
+                   sum(duplicated(gpkg_id[valid_gpkg])))
+)
+
+# Percentage of polygons with a matching CSV ID
+mean(gpkg_id[valid_gpkg] %in% csv_id[valid_csv]) * 100
+
+# Inspect unmatched polygons without printing geometry
+unmatched = which(!gpkg_id %in% csv_id)
+sf::st_drop_geometry(forest[unmatched, ])
+
+# Add cleaned keys and join CSV attributes to polygons
+csv$join_id = csv_id
+forest$join_id = gpkg_id
+
+forest_joined = left_join(
+  forest,
+  csv,
+  by = "join_id",
+  relationship = "many-to-one",
+  suffix = c("", "_csv")
+)
+
+csv_cols = names(forest_joined)[endsWith(names(forest_joined), "_csv")]
+duplicate_cols = csv_cols[
+  sub("_csv$", "", csv_cols) %in% names(forest_joined)
+]
+
+duplicate_cols  # Review columns to remove
+
+forest_joined = forest_joined %>%
+  dplyr::select(-dplyr::all_of(duplicate_cols))
+
+```
+
+After data joining then we can remove other low quality data fields and sort by specific variables of interest.
+
+```{r}
+#| echo: false
+
+#More data received, need to join one column
+dw = read_csv(file.path(rawdir, "DW_predict.csv"))
+
+dw_data = dw %>%
+  filter(!is.na(tot), !trimws(as.character(tot)) %in% c("", "<NA>")) %>%
+  select(adress_for, dead_wood = tot)
+
+forest_joined = forest_joined %>%
+  left_join(dw_data, by = "adress_for", relationship = "many-to-one")
+
+
+
+
+#Identify the number of NA values 
+#Need to include NA and "<NA>" character strings
+na_pct = vapply(
+  sf::st_drop_geometry(forest_joined),
+  function(x) {
+    missing = is.na(x)
+    if (is.character(x) || is.factor(x)) {
+      missing = missing | trimws(as.character(x)) %in% c("<NA>", "")
+    }
+    mean(missing) * 100
+  },
+  numeric(1)
+)
+
+na_summary = data.frame(column = names(na_pct), pct_NA = unname(na_pct))
+na_summary70 = na_summary[na_summary$pct_NA > 70, ]
+na_summary70 = na_summary30[order(-na_summary70$pct_NA), ]
+
+na_summary70
+
+
+forest_joined = forest_joined %>%
+  dplyr::select(-dplyr::all_of(na_summary70$column))
+
+#Find duplicate columns/fields with different names
+find_duplicate_fields = function(x) {
+  fields = names(sf::st_drop_geometry(x))
+
+  hashes = vapply(fields, function(nm) {
+    v = trimws(as.character(x[[nm]]))
+    v[is.na(v) | v %in% c("<NA>", "")] = NA_character_
+    digest::digest(v, algo = "sha256")
+  }, character(1))
+
+  groups = split(fields, hashes)
+  groups = unname(groups[lengths(groups) > 1])
+  names(groups) = paste0("group_", seq_along(groups))
+  groups
+}
+
+# Requires the digest package
+duplicate_fields = find_duplicate_fields(forest_joined)
+duplicate_fields
+
+remove_fields = unlist(lapply(duplicate_fields, function(x) x[-1]),
+                       use.names = FALSE)
+
+forest_joined = forest_joined %>%
+  dplyr::select(-dplyr::all_of(remove_fields))
+
+#Removing unecessary or undetected duplicate fields 
+forest_edit = forest_joined |>
+  select(!(area_type_cd:site_type_cd)) |>
+  select(!(stand_struct_cd:rotation_age)) |>
+  select(!(site_class_cd_1:site_class_cd_3)) |>
+  select(!(area_type_:relief_cd)) |>
+  select(!(veg_cover_:c_pop_std)) |>
+  select(!(jpt_income:age_class))
+        
+
+```
+
+Further removal of fields for constructing resistance surface.
+
+```{r}
+#| echo: false
+
+drop_fields = c(
+  "rotation_age", "min_harvest_age", "harvest_type", "rebnia_v",
+  "forest_func_cd", "prot_category_cd", "silviculture_cd",
+  "PN_PRC", "REZ_PRC", "OSO_PRC", "SOO_PRC",
+  "site_class_1", "jpt_income", "income", "WYB_MOR_LN"
+)
+
+forest_res = forest_edit |>
+   dplyr::select(
+    -dplyr::any_of(drop_fields),
+    -dplyr::matches("^(target_|bhd_|volume_|masa_domni)", ignore.case = TRUE)
+  )
+
+forest_res1000 = forest_res[1:1000,]
+```
+
+### Polygon Manipulation for Patch Metrics
+
+Dissolving of forest polygons in close proximity in order to better calculate contiguous patch size and patch metrics.
+
+This code block does NOT retain other attributes in from the different forest parcels.
+
+```{r}
+parallel_patch_regions = function(g, gap_m = 75, workers = 3,
+                                 batch_size = 25000) {
+  stopifnot(length(g) > 0, workers >= 1, batch_size >= 1)
+
+  # Prepare geometry-only batches
+  ids = split(seq_along(g),
+              ceiling(seq_along(g) / batch_size))
+  batches = lapply(ids, function(i) g[i])
+
+  # Windows-compatible cluster; stop automatically on completion/error
+  cl = parallel::makePSOCKcluster(workers)
+  on.exit(parallel::stopCluster(cl), add = TRUE)
+
+  # Avoid sending the function's full environment to workers
+  buffer_union = function(x, distance) {
+    sf::st_union(
+      sf::st_buffer(x, dist = distance, nQuadSegs = 12)
+    )
+  }
+  environment(buffer_union) = baseenv()
+
+  message("Buffering and dissolving ", length(batches), " batches...")
+  unions = parallel::parLapplyLB(
+    cl, batches, buffer_union, distance = gap_m / 2
+  )
+
+  message("Merging batches into global patches...")
+  sf::st_cast(
+    sf::st_union(do.call(c, unions)),
+    "POLYGON"
+  )
+}
+
+#Set proximity distance for dissolving polygons
+gap_m = 40
+
+# Work with geometry only, in a projected CRS with meter units
+forest_geom = forest_res %>%
+  st_transform(3035) %>%
+  st_geometry() %>%
+  st_make_valid() %>%
+  st_collection_extract("POLYGON") %>%
+  st_cast("POLYGON")
+
+# Identify proximity-connected patches using half-distance buffers
+patch_regions = parallel_patch_regions(
+  forest_geom,
+  gap_m = 40,
+  workers = 5,
+  batch_size = 25000
+)
+# Assign each original polygon part to its patch
+matches = st_intersects(st_point_on_surface(forest_geom), patch_regions)
+stopifnot(all(lengths(matches) == 1L))
+
+forest_parts = st_sf(
+  patch_id = vapply(matches, function(x) x[1], integer(1)),
+  geometry = forest_geom
+)
+
+# Dissolve original polygons within each patch
+forest_patches40 = forest_parts %>%
+  group_by(patch_id) %>%
+  summarise(do_union = TRUE, .groups = "drop")
+
+# Patch area, perimeter, and edge-to-area ratio
+forest_patches40$patch_area_ha =
+  as.numeric(st_area(forest_patches40)) / 10000
+
+forest_patches40$edge_m =
+  as.numeric(st_length(st_boundary(st_geometry(forest_patches40))))
+
+forest_patches40$edge_m_per_ha =
+  forest_patches40$edge_m / forest_patches40$patch_area_ha
+
+write_sf(forest_patches40, file.path(rawdir, "forest_patches40mfull.gpkg"))
+
+```
+
+This code block retains other attributes from the largest forest parcel amongst a collection of dissolved parcels.
+
+```{r}
+parallel_patch_regions = function(x, gap_m = 75, workers = 3,
+                                 batch_size = 25000) {
+  fields = c("adress_for", "spec_age", "zadrz_DRZEW",
+             "zadrz_PODSZ", "dead_wood", "area_type")
+  stopifnot(inherits(x, "sf"), all(fields %in% names(x)), nrow(x) > 0)
+
+  # Preserve source attributes and original polygon areas
+  attrs = sf::st_drop_geometry(x)[, fields, drop = FALSE]
+  attrs$source_row = seq_len(nrow(x))
+
+  g = sf::st_make_valid(sf::st_geometry(sf::st_transform(x, 3035)))
+  original_area = as.numeric(sf::st_area(g))
+
+  # Track source rows when multipart polygons are split
+  parts = sf::st_sf(source_row = attrs$source_row, geometry = g)
+  parts = sf::st_cast(
+    sf::st_collection_extract(parts, "POLYGON"), "POLYGON"
+  )
+  parts = parts[!sf::st_is_empty(parts), ]
+  g = sf::st_geometry(parts)
+
+  ids = split(seq_along(g), ceiling(seq_along(g) / batch_size))
+  batches = lapply(ids, function(i) g[i])
+
+  cl = parallel::makePSOCKcluster(workers)
+  on.exit(parallel::stopCluster(cl), add = TRUE)
+
+  buffer_union = function(x, distance) {
+    sf::st_union(sf::st_buffer(x, dist = distance, nQuadSegs = 12))
+  }
+  environment(buffer_union) = baseenv()
+
+  message("Buffering and dissolving ", length(batches), " batches...")
+  unions = parallel::parLapplyLB(
+    cl, batches, buffer_union, distance = gap_m / 2
+  )
+
+  message("Merging batches and assigning patch IDs...")
+  regions = sf::st_cast(sf::st_union(do.call(c, unions)), "POLYGON")
+  matches = sf::st_intersects(sf::st_point_on_surface(g), regions)
+  stopifnot(all(lengths(matches) == 1L))
+  parts$patch_id = vapply(matches, function(z) z[1], integer(1))
+
+  # Select the largest original polygon contributing to each patch
+  representatives = parts %>%
+    sf::st_drop_geometry() %>%
+    dplyr::group_by(patch_id) %>%
+    dplyr::summarise(
+      source_row = source_row[which.max(original_area[source_row])],
+      .groups = "drop"
+    ) %>%
+    dplyr::left_join(attrs, by = "source_row", relationship = "many-to-one")
+
+  message("Dissolving original forest geometry...")
+  patches = parts %>%
+    dplyr::select(patch_id) %>%
+    dplyr::group_by(patch_id) %>%
+    dplyr::summarise(do_union = TRUE, .groups = "drop") %>%
+    dplyr::left_join(representatives, by = "patch_id")
+
+  patches$patch_area_ha = as.numeric(sf::st_area(patches)) / 10000
+  patches$edge_m = as.numeric(
+    sf::st_length(sf::st_boundary(sf::st_geometry(patches)))
+  )
+  patches$edge_m_per_ha = patches$edge_m / patches$patch_area_ha
+  patches
+}
+
+forest_patches_new40 = parallel_patch_regions(
+  forest_edit, gap_m = 40, workers = 5, batch_size = 25000
+)
+write_sf(forest_patches_new40, file.path(rawdir, "forest_newpatches40m.shp"))
+```

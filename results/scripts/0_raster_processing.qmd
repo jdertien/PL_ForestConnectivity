@@ -176,8 +176,10 @@ forest_res1000 = forest_res[1:1000,]
 
 Dissolving of forest polygons in close proximity in order to better calculate contiguous patch size and patch metrics.
 
+This code block does NOT retain other attributes in from the different forest parcels.
+
 ```{r}
-parallel_patch_regions = function(g, gap_m = 75, workers = 5,
+parallel_patch_regions = function(g, gap_m = 75, workers = 3,
                                  batch_size = 25000) {
   stopifnot(length(g) > 0, workers >= 1, batch_size >= 1)
 
@@ -256,9 +258,79 @@ write_sf(forest_patches40, file.path(rawdir, "forest_patches40mfull.gpkg"))
 
 ```
 
+This code block retains other attributes from the largest forest parcel amongst a collection of dissolved parcels.
+
 ```{r}
+parallel_patch_regions = function(x, gap_m = 75, workers = 3,
+                                 batch_size = 25000) {
+  fields = c("adress_for", "spec_age", "zadrz_DRZEW",
+             "zadrz_PODSZ", "dead_wood", "area_type")
+  stopifnot(inherits(x, "sf"), all(fields %in% names(x)), nrow(x) > 0)
 
+  # Preserve source attributes and original polygon areas
+  attrs = sf::st_drop_geometry(x)[, fields, drop = FALSE]
+  attrs$source_row = seq_len(nrow(x))
 
-# Use forest_geom created in the earlier code
+  g = sf::st_make_valid(sf::st_geometry(sf::st_transform(x, 3035)))
+  original_area = as.numeric(sf::st_area(g))
+
+  # Track source rows when multipart polygons are split
+  parts = sf::st_sf(source_row = attrs$source_row, geometry = g)
+  parts = sf::st_cast(
+    sf::st_collection_extract(parts, "POLYGON"), "POLYGON"
+  )
+  parts = parts[!sf::st_is_empty(parts), ]
+  g = sf::st_geometry(parts)
+
+  ids = split(seq_along(g), ceiling(seq_along(g) / batch_size))
+  batches = lapply(ids, function(i) g[i])
+
+  cl = parallel::makePSOCKcluster(workers)
+  on.exit(parallel::stopCluster(cl), add = TRUE)
+
+  buffer_union = function(x, distance) {
+    sf::st_union(sf::st_buffer(x, dist = distance, nQuadSegs = 12))
+  }
+  environment(buffer_union) = baseenv()
+
+  message("Buffering and dissolving ", length(batches), " batches...")
+  unions = parallel::parLapplyLB(
+    cl, batches, buffer_union, distance = gap_m / 2
+  )
+
+  message("Merging batches and assigning patch IDs...")
+  regions = sf::st_cast(sf::st_union(do.call(c, unions)), "POLYGON")
+  matches = sf::st_intersects(sf::st_point_on_surface(g), regions)
+  stopifnot(all(lengths(matches) == 1L))
+  parts$patch_id = vapply(matches, function(z) z[1], integer(1))
+
+  # Select the largest original polygon contributing to each patch
+  representatives = parts %>%
+    sf::st_drop_geometry() %>%
+    dplyr::group_by(patch_id) %>%
+    dplyr::summarise(
+      source_row = source_row[which.max(original_area[source_row])],
+      .groups = "drop"
+    ) %>%
+    dplyr::left_join(attrs, by = "source_row", relationship = "many-to-one")
+
+  message("Dissolving original forest geometry...")
+  patches = parts %>%
+    dplyr::select(patch_id) %>%
+    dplyr::group_by(patch_id) %>%
+    dplyr::summarise(do_union = TRUE, .groups = "drop") %>%
+    dplyr::left_join(representatives, by = "patch_id")
+
+  patches$patch_area_ha = as.numeric(sf::st_area(patches)) / 10000
+  patches$edge_m = as.numeric(
+    sf::st_length(sf::st_boundary(sf::st_geometry(patches)))
+  )
+  patches$edge_m_per_ha = patches$edge_m / patches$patch_area_ha
+  patches
+}
+
+forest_patches_new40 = parallel_patch_regions(
+  forest_edit, gap_m = 40, workers = 5, batch_size = 25000
+)
 
 ```
