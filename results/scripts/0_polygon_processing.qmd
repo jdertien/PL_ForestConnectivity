@@ -334,3 +334,38 @@ forest_patches_new40 = parallel_patch_regions(
 )
 write_sf(forest_patches_new40, file.path(rawdir, "forest_newpatches40m.shp"))
 ```
+
+```{r}
+#| echo: false
+
+forest_patches_new40 = st_read(file.path(rawdir, "forest_newpatches40m.shp"))
+combo_forest = st_read(file.path(rawdir, "pl_forestunion_dissolve.shp"))
+
+fields = c("adrss_f", "spec_ag", "z_DRZEW",
+             "z_PODSZ", "dead_wd", "are_typ")
+
+# Align coordinate systems and calculate original polygon areas
+forest_old = st_transform(forest_patches_new40, st_crs(combo_forest))
+old_area = as.numeric(st_area(forest_old))
+
+# Find original polygons intersecting each new patch
+hits = st_intersects(combo_forest, forest_old)
+
+# Select the largest original polygon for each new patch
+largest = vapply(hits, function(i) {
+  if (!length(i)) return(NA_integer_)
+  i[which.max(old_area[i])]
+}, integer(1))
+
+# Transfer its identifier and attributes, preserving new geometries
+attributes_old = st_drop_geometry(forest_old)
+combo_forest[fields] = attributes_old[largest, fields, drop = FALSE]
+
+# Check patches without original forest information
+sum(is.na(largest))
+
+
+diss_forest = combo_forest |>
+  arrange(-desc(adrss_f))|>
+  relocate(geometry, .after = last_col())
+```
