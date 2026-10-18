@@ -1,0 +1,479 @@
+---
+title: "Habitat Quality Index Merge"
+format: html
+editor: visual
+---
+
+## Quarto
+
+Quarto enables you to weave together content and executable code into a finished document. To learn more about Quarto see <https://quarto.org>.
+
+## Running Code
+
+When you click the **Render** button a document will be generated that includes both content and the output of embedded code. You can embed code like this:
+
+```{r}
+library(data.table)
+library(terra)
+
+# ---- paths -----------------------------------------------------------------
+root <- "H:/pl_forest_conn/PL_ForestConnectivity/results/data/raw_data"
+outdir <- file.path(root, "lynx_hqi")
+dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
+
+stands_file <- file.path(root, "lynx_hqi", "lynx_hqi_stands_input.rds")
+
+# EDIT THIS: binary forest raster in EPSG:2180; forest > 0, non-forest 0/NA
+forest_file <- file.path(root, "pl_corine_forest100m.tif")
+
+# cached 1-km metrics; deleted/rebuilt if forest input or settings change
+metrics_file <- file.path(outdir, "lynx_forest_metrics_1km.tif")
+
+# ---- settings ---------------------------------------------------------------
+FGRID <- 1000       # 1-km landscape raster
+FMIN <- 0.50        # >=50% forest => forest cell
+WIN <- 5            # +/- 5 cells => 11 x 11 km forest-share window
+CELL <- 10000       # 10-km output cells
+MINCELL <- 100      # min forest area [ha] for cell summaries/maps
+HQI_GOOD <- 0.40
+PATCH_KM2 <- 100
+
+# Executed weights in the original Stata W0 matrix (not the older header text)
+w <- c(core=.30, land=.30, human=.25, road=.15,
+       cover=.36, age=.12, spec=.06, dens=.06)
+
+# ---- helpers ----------------------------------------------------------------
+pwlin <- function(x, k) {
+  k <- matrix(k, ncol=2, byrow=TRUE)
+  approx(k[,1], k[,2], xout=x, rule=2, ties="ordered")$y
+}
+
+# Area-weighted percentile rank; tied x values receive their mean rank.
+wrank_w <- function(x, wt) {
+  ans <- rep(NA_real_, length(x))
+  ok <- !is.na(x) & !is.na(wt) & wt > 0
+  if (!any(ok)) return(ans)
+  d <- data.table(i=which(ok), x=x[ok], wt=wt[ok])
+  setorder(d, x)
+  tot <- sum(d$wt)
+  d[, r := (cumsum(wt) - wt/2) / tot]
+  d[, rr := mean(r), by=x]
+  ans[d$i] <- d$rr
+  ans
+}
+
+rowmax2 <- function(a, b) {
+  out <- a
+  out[is.na(out)] <- b[is.na(out)]
+  both <- !is.na(a) & !is.na(b)
+  out[both] <- pmax(a[both], b[both])
+  out
+}
+
+wmean <- function(x, wt) {
+  ok <- !is.na(x) & !is.na(wt) & wt > 0
+  if (!any(ok)) return(NA_real_)
+  weighted.mean(x[ok], wt[ok])
+}
+
+score_understory <- function(x, described) {
+  s <- toupper(trimws(as.character(x)))
+  num <- suppressWarnings(as.numeric(sub(",", ".", s, fixed=TRUE)))
+  z <- rep(NA_real_, length(x))
+
+  z[!is.na(num) & num < .10] <- .05
+  z[!is.na(num) & num >= .10 & num < .35] <- .30
+  z[!is.na(num) & num >= .35 & num < .70] <- 1.00
+  z[!is.na(num) & num >= .70] <- .50
+
+  txt <- is.na(num)
+  z[txt & grepl("^(BR|BRAK|NIE)", s)] <- .05
+  z[txt & grepl("^(RZ|POJ|LUŹ|LUZ|PRZ|SŁ|SL|MAŁ)", s)] <- .30
+  z[txt & grepl("^(UM|ŚR|SR|KĘP|KEP|GR|CZ)", s)] <- 1.00
+  z[txt & grepl("^(GĘ|GE|PEŁ|PEL|ZW|SIL|DUŻ|DUZ)", s)] <- .50
+
+  blank <- is.na(x) | s == "" | s %in% c(".","<NA>","NA","NAN","N/A","NULL")
+  z[described & is.na(z) & blank] <- .05
+  z[described & is.na(z)] <- .50
+  z[!described] <- NA_real_
+  z
+}
+
+```
+
+You can add options to executable code like this
+
+```{r}
+#| echo: false
+# Original understory score rules. NA within an otherwise described stand is
+# treated as "none" (0.05); stands lacking zadrz data remain NA for imputation.
+# Fill missing stand-level SCORES from original observed values only, using the
+# same progressively coarser ecological strata as the Stata fill_strata program.
+# Impute missing HQI scores from genuinely observed stands only
+fill_strata <- function(d, var) {
+  observed <- !is.na(d[[var]])
+  d[, paste0(var, "_imputed") := !observed]
+
+  strata <- list(
+    c("gat_wiek","agecl","tsl_tro","kraina_cd"),
+    c("gat_wiek","agecl","tsl_tro"),
+    c("gat_wiek","agecl"),
+    "gat_wiek"
+  )
+
+  for (s in strata) {
+    s <- s[s %chin% names(d)]
+    if (!length(s) || !any(is.na(d[[var]]))) next
+
+    means <- d[observed, .(m=mean(get(var), na.rm=TRUE)), by=s]
+    means <- means[is.finite(m)]
+    if (!nrow(means)) next
+
+    ii <- which(is.na(d[[var]]))
+    vals <- means[d[ii, ..s], on=s]$m
+    x <- d[[var]]
+    x[ii] <- vals
+    set(d, j=var, value=x)
+  }
+
+  if (any(is.na(d[[var]]))) {
+    m <- mean(d[[var]][observed], na.rm=TRUE)
+    d[is.na(get(var)), (var) := m]
+  }
+  invisible(d)
+}
+
+
+```
+
+The `echo: false` option disables the printing of code (only output is displayed).
+```{r}
+# =============================================================================
+# 1. Read prepared LP + non-LP stand data
+# =============================================================================
+st <- as.data.table(readRDS(stands_file))
+
+required <- c(
+  "sid","E","N","b_area","src","own_g","age","gat1","gat_wiek",
+  "tsl_lok","tsl_tro","dw","zadrz_drzew","zadrz_podsz",
+  "patch_km2","g_patch","g_forest","g_land","g_built","g_road","h_drop"
+)
+miss <- setdiff(required, names(st))
+if (length(miss)) stop("Missing required columns: ", paste(miss, collapse=", "))
+
+st <- st[!is.na(E) & !is.na(N) & !is.na(b_area) & b_area > 0]
+
+numvars <- intersect(
+  c("E","N","b_area","age","gat1","gat_wiek","tsl_lok","tsl_tro","dw",
+    "zadrz_drzew","patch_km2","g_patch","g_forest","g_land","g_built",
+    "g_road","h_drop","sh_igl","sh1"), names(st)
+)
+st[, (numvars) := lapply(.SD, function(x) suppressWarnings(as.numeric(x))),
+   .SDcols=numvars]
+
+st[, agecl := pmin(floor(age/20), 7)]
+if (!"zadrz_ok" %in% names(st))
+  st[, zadrz_ok := !is.na(zadrz_drzew) | !is.na(zadrz_podsz)]
+
+# =============================================================================
+# 2. Build 1-km forest metrics from the 100-m EPSG:3035 forest raster
+# =============================================================================
+if (REBUILD_METRICS || !file.exists(metrics_file)) {
+  message("Building 1-km forest metrics...")
+  fr <- rast(forest_file)[[1]]
+
+  if (!grepl("3035|LAEA Europe", crs(fr), ignore.case=TRUE))
+    stop("forest_file must be EPSG:3035.")
+  if (!all(round(res(fr), 6) == c(100,100)))
+    stop("forest_file must have 100 x 100 m resolution.")
+
+  # Keep NA outside raster; force valid cells to binary 0/1
+  fr <- ifel(is.na(fr), NA, ifel(fr > 0, 1, 0))
+
+  # 100 m -> 1 km forest proportion
+  forest_frac <- aggregate(fr, fact=10, fun=mean, na.rm=TRUE)
+  names(forest_frac) <- "forest_frac"
+
+  # >=50% forest = forest cell
+  forest_cell <- ifel(forest_frac >= FMIN, 1, NA)
+
+  # 4-neighbour contiguous forest complexes
+  patch_id <- patches(forest_cell, directions=4)
+
+  # Forest area within each connected complex [km2]
+  za <- zonal(forest_frac, patch_id, fun="sum", na.rm=TRUE)
+  comp_km2 <- subst(patch_id, za[[1]], za[[2]])
+  names(comp_km2) <- "comp_km2"
+
+  # Euclidean distance from each forest cell centre to nearest non-forest centre
+  nonforest <- ifel(is.na(forest_cell) & !is.na(forest_frac), 1, NA)
+  dist_nonforest <- distance(nonforest)
+  edge_raw <- dist_nonforest/1000 - .5
+  edge_raw <- ifel(edge_raw < 0, 0, edge_raw)
+  dedge_km <- ifel(!is.na(forest_cell), edge_raw, 0)
+  names(dedge_km) <- "dedge_km"
+
+  # Core area: approximately >=1 km inside forest; equivalent to original
+  # two-cell criterion using the 1-km raster
+  core_fraction <- ifel(!is.na(forest_cell) & dedge_km >= 1.5,
+                        forest_frac, 0)
+  zc <- zonal(core_fraction, patch_id, fun="sum", na.rm=TRUE)
+  compcore_km2 <- subst(patch_id, zc[[1]], zc[[2]])
+  names(compcore_km2) <- "compcore_km2"
+
+  # Forest proportion in 11 x 11 km window
+  fsh_win <- focal(
+    forest_frac,
+    w=matrix(1, 2*WIN+1, 2*WIN+1),
+    fun=mean, na.rm=TRUE
+  )
+  names(fsh_win) <- "fsh_win"
+
+  fm <- c(forest_frac, comp_km2, compcore_km2, dedge_km, fsh_win)
+  writeRaster(fm, metrics_file, overwrite=TRUE)
+  message("Saved: ", metrics_file)
+
+} else {
+  fm <- rast(metrics_file)
+  if (!grepl("3035|LAEA Europe", crs(fm), ignore.case=TRUE))
+    stop("Cached metrics are not EPSG:3035. Set REBUILD_METRICS <- TRUE.")
+}
+
+
+```
+
+```{r}
+# =============================================================================
+# 3. Extract 3035 forest metrics to stands; keep original E/N in EPSG:2180
+# =============================================================================
+pts2180 <- vect(st, geom=c("E","N"), crs="EPSG:2180", keepgeom=FALSE)
+pts3035 <- project(pts2180, "EPSG:3035")
+xy3035 <- crds(pts3035)
+st[, `:=`(E3035=xy3035[,1], N3035=xy3035[,2])]
+
+land <- as.data.table(extract(fm, pts3035, ID=FALSE))
+for (v in names(land)) st[, (v) := land[[v]]]
+
+cat("Missing forest metric extraction:", sum(is.na(st$forest_frac)),
+    "of", nrow(st), "stands\n")
+
+# =============================================================================
+# 4. HQI components
+# =============================================================================
+
+# Forest complex / patch size
+st[, core_km2 := fifelse(!is.na(patch_km2), patch_km2, comp_km2)]
+st[, f_core := g_patch]
+st[is.na(f_core), f_core := pwlin(comp_km2,
+  c(25,0, 25.001,.05, 50,.15, 100,.5, 200,.8, 400,1))]
+st[, core_pos := !is.na(f_core) & f_core > 0]
+
+# Human pressure: no c_pop_std; original fallback is g_built
+st[, f_human := g_built]
+
+# Roads: already scored by the 5-km grid
+st[, f_road := g_road]
+
+# Edge + landscape forest amount
+st[, f_edge := pwlin(dedge_km,
+  c(0,.1, .5,.4, 1.5,.8, 2.5,1))]
+st[, f_share := pwlin(100*fsh_win,
+  c(20,.05, 40,.4, 60,.8, 75,1))]
+st[, f_land := fifelse(
+  !is.na(g_forest) & !is.na(g_land),
+  (g_forest*g_land*f_edge)^(1/3),
+  sqrt(f_edge*f_share)
+)]
+
+# Understory/regeneration; private/unmatched stands imputed by strata
+st[, f_podsz := score_understory(zadrz_podsz, zadrz_ok)]
+if ("zadrz_podr" %in% names(st)) {
+  st[, f_podr := score_understory(zadrz_podr, zadrz_ok)]
+  st[, f_under := rowmax2(f_podsz, f_podr)]
+} else st[, f_under := f_podsz]
+fill_strata(st, "f_under")
+
+# Ruggedness from h_drop in 5-km grid
+st[, r_rugg := wrank_w(h_drop, b_area)]
+st[, f_rugg := pwlin(r_rugg, c(.5,.2, .9,1))]
+
+# Dead wood
+st[, f_dw := pwlin(dw, c(5,.2, 20,.6, 50,1))]
+st[, f_dw6 := pmin(f_dw, .6)]
+
+# Stalking cover
+st[, f_cover := rowmax2(f_under, f_dw6)]
+upland <- !is.na(st$tsl_lok) & st$tsl_lok >= 2
+st[upland, f_cover := rowmax2(f_cover, f_rugg)]
+st[, cover_src := fifelse(
+  !is.na(f_under) & f_cover == f_under, "understory",
+  fifelse(upland & !is.na(f_rugg) & f_cover == f_rugg, "ruggedness",
+          fifelse(!is.na(f_dw6) & f_cover == f_dw6, "deadwood", NA_character_))
+)]
+
+# Stand age
+st[, f_age := fcase(
+  is.na(age), NA_real_,
+  age <= 10, .6,
+  age <= 30, 1,
+  age <= 60, .7,
+  age <= 100, .4,
+  default=.6
+)]
+
+# Species composition
+if (!"sh_igl" %in% names(st)) st[, sh_igl := NA_real_]
+if (!"sh1" %in% names(st)) st[, sh1 := NA_real_]
+st[, f_spec := fifelse(is.na(gat1), NA_real_, 1)]
+st[gat1 == 1 & src == 1 & (sh_igl >= .8 | is.na(sh_igl)), f_spec := .5]
+st[gat1 == 1 & src == 2 & (sh1 >= .8 | is.na(sh1)), f_spec := .5]
+st[gat1 %in% c(2,3), f_spec := .8]
+
+# Tree stocking; impute SCORE rather than raw stocking
+st[zadrz_drzew <= 0 | zadrz_drzew > 2, zadrz_drzew := NA_real_]
+st[, f_dens := pwlin(zadrz_drzew, c(.3,.6, .7,1))]
+st[!zadrz_ok, f_dens := NA_real_]
+fill_strata(st, "f_dens")
+```
+
+
+```{r}
+# =============================================================================
+# 5. Final HQI
+# =============================================================================
+components <- names(w)
+for (v in components)
+  st[, paste0("l_", v) := log(pmax(get(paste0("f_", v)), .01))]
+
+st[, macro := exp(
+  w["core"]*l_core + w["land"]*l_land +
+  w["human"]*l_human + w["road"]*l_road
+) * core_pos]
+
+st[, micro := exp((
+  w["cover"]*l_cover + w["age"]*l_age +
+  w["spec"]*l_spec + w["dens"]*l_dens
+) / .6)]
+
+st[, hqi := macro * micro^.6]
+st[, patch_ok := fifelse(is.na(hqi), NA,
+  hqi >= HQI_GOOD & core_km2 >= PATCH_KM2)]
+
+st[, hqi_class := cut(hqi,
+  breaks=c(-Inf,.2,.4,.6,.8,Inf), right=FALSE,
+  labels=c("very low <0.2","low 0.2-0.4","medium 0.4-0.6",
+           "high 0.6-0.8","very high >=0.8"))]
+
+# Limiting factor = largest weighted loss
+st[, `:=`(limiting_factor=NA_character_, .max_loss=-Inf)]
+for (v in components) {
+  loss <- -w[v] * st[[paste0("l_", v)]]
+  hit <- !is.na(loss) & loss > st$.max_loss
+  st$limiting_factor[hit] <- v
+  st$.max_loss[hit] <- loss[hit]
+}
+st[!core_pos, limiting_factor := "core"]
+st[, .max_loss := NULL]
+
+# Fixed alternative-weight sensitivity sets from the original script
+st[, hqi_equal := exp(.2*(l_core+l_land+l_human+l_road+
+                          l_cover+l_age+l_spec+l_dens))*core_pos]
+st[, hqi_landscape := exp(.45*l_core+.30*l_land+.30*l_human+.15*l_road+
+                           .20*l_cover+.06*l_age+.03*l_spec+.03*l_dens)*core_pos]
+st[, hqi_stand := exp(.25*l_core+.20*l_land+.20*l_human+.10*l_road+
+                       .50*l_cover+.15*l_age+.10*l_spec+.10*l_dens)*core_pos]
+
+# =============================================================================
+# 6. QA
+# =============================================================================
+cat("\nHQI missing:", sum(is.na(st$hqi)), "/", nrow(st), "\n")
+cat("Understory scores imputed:", sum(st$f_under_imputed),
+    sprintf("(%.1f%%)\n", 100*mean(st$f_under_imputed)))
+cat("Density scores imputed:", sum(st$f_dens_imputed),
+    sprintf("(%.1f%%)\n", 100*mean(st$f_dens_imputed)))
+
+qa_owner <- st[, .(
+  area_ha=sum(b_area, na.rm=TRUE),
+  hqi=wmean(hqi,b_area), macro=wmean(macro,b_area), micro=wmean(micro,b_area),
+  pct_good=100*wmean(as.numeric(hqi >= HQI_GOOD),b_area),
+  pct_patch=100*wmean(as.numeric(patch_ok),b_area),
+  pct_under_imputed=100*wmean(as.numeric(f_under_imputed),b_area),
+  pct_dens_imputed=100*wmean(as.numeric(f_dens_imputed),b_area)
+), by=own_g]
+print(qa_owner)
+
+qa_source <- st[, .(
+  n_stands=.N,
+  area_ha=sum(b_area, na.rm=TRUE),
+  hqi=wmean(hqi,b_area),
+  pct_under_imputed=100*wmean(as.numeric(f_under_imputed),b_area),
+  pct_dens_imputed=100*wmean(as.numeric(f_dens_imputed),b_area)
+), by=src]
+print(qa_source)
+```
+
+
+```{r}
+# =============================================================================
+# 7. 10-km summaries in original EPSG:2180 coordinate system
+# =============================================================================
+st[, `:=`(cx=floor(E/CELL), cy=floor(N/CELL))]
+
+cells <- st[!is.na(hqi), .(
+  forest_ha=sum(b_area, na.rm=TRUE),
+  lp_ha=sum(b_area*(src==1), na.rm=TRUE),
+  eff_ha=sum(b_area*hqi, na.rm=TRUE),
+  patch_ha=sum(b_area*as.numeric(patch_ok), na.rm=TRUE),
+  hqi=wmean(hqi,b_area),
+  hqi_equal=wmean(hqi_equal,b_area),
+  hqi_landscape=wmean(hqi_landscape,b_area),
+  hqi_stand=wmean(hqi_stand,b_area),
+  macro=wmean(macro,b_area), micro=wmean(micro,b_area),
+  f_core=wmean(f_core,b_area), f_land=wmean(f_land,b_area),
+  f_human=wmean(f_human,b_area), f_road=wmean(f_road,b_area),
+  f_cover=wmean(f_cover,b_area), f_age=wmean(f_age,b_area),
+  f_spec=wmean(f_spec,b_area), f_dens=wmean(f_dens,b_area)
+), by=.(cx,cy)]
+
+cell_ha <- (CELL/100)^2
+cells[, `:=`(
+  hab_pct=100*eff_ha/cell_ha,
+  patch_pct=100*patch_ha/cell_ha,
+  E=(cx+.5)*CELL,
+  N=(cy+.5)*CELL
+)]
+
+# =============================================================================
+# 8. National summary and save
+# =============================================================================
+national <- st[!is.na(hqi), .(
+  area_ha=sum(b_area, na.rm=TRUE),
+  hqi=wmean(hqi,b_area), macro=wmean(macro,b_area), micro=wmean(micro,b_area),
+  pct_good=100*wmean(as.numeric(hqi >= HQI_GOOD),b_area),
+  pct_patch=100*wmean(as.numeric(patch_ok),b_area),
+  f_core=wmean(f_core,b_area), f_land=wmean(f_land,b_area),
+  f_human=wmean(f_human,b_area), f_road=wmean(f_road,b_area),
+  f_cover=wmean(f_cover,b_area), f_age=wmean(f_age,b_area),
+  f_spec=wmean(f_spec,b_area), f_dens=wmean(f_dens,b_area)
+)]
+print(national)
+
+saveRDS(st, file.path(outdir, "lynx_hqi_stands.rds"))
+saveRDS(cells, file.path(outdir, "lynx_hqi_cells.rds"))
+fwrite(st, file.path(outdir, "lynx_hqi_stands.csv"))
+fwrite(cells, file.path(outdir, "lynx_hqi_cells.csv"))
+fwrite(national, file.path(outdir, "lynx_hqi_national.csv"))
+fwrite(qa_owner, file.path(outdir, "lynx_hqi_by_owner.csv"))
+fwrite(qa_source, file.path(outdir, "lynx_hqi_by_source.csv"))
+
+if (requireNamespace("openxlsx", quietly=TRUE)) {
+  openxlsx::write.xlsx(
+    list(Poland=national, Ownership=qa_owner, Source=qa_source),
+    file.path(outdir, "lynx_hqi_summary.xlsx"),
+    overwrite=TRUE
+  )
+}
+
+message("Done. Results written to: ", outdir)
+```
+

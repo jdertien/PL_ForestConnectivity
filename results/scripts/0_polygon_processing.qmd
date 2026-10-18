@@ -83,10 +83,15 @@ dw_data = dw %>%
   filter(!is.na(tot), !trimws(as.character(tot)) %in% c("", "<NA>")) %>%
   select(adress_for, dead_wood = tot)
 
+outside_dw = read_csv(file.path(rawdir, "DW_predict.csv"))
+
 forest_joined = forest_joined %>%
   left_join(dw_data, by = "adress_for", relationship = "many-to-one")
 
+forest_joined = forest_joined |>
+  select(!(fid))
 
+st_write(forest_joined, file.path(rawdir, "pl_forestjoined.gpkg"), append = FALSE)
 
 
 #Identify the number of NA values 
@@ -105,7 +110,7 @@ na_pct = vapply(
 
 na_summary = data.frame(column = names(na_pct), pct_NA = unname(na_pct))
 na_summary70 = na_summary[na_summary$pct_NA > 70, ]
-na_summary70 = na_summary30[order(-na_summary70$pct_NA), ]
+na_summary70 = na_summary70[order(-na_summary70$pct_NA), ]
 
 na_summary70
 
@@ -169,7 +174,8 @@ forest_res = forest_edit |>
     -dplyr::matches("^(target_|bhd_|volume_|masa_domni)", ignore.case = TRUE)
   )
 
-forest_res1000 = forest_res[1:1000,]
+st_write(forest_edit, file.path(rawdir, "pl_forest_edit.gpkg"), append = FALSE)
+
 ```
 
 ### Polygon Manipulation for Patch Metrics

@@ -1,0 +1,192 @@
+---
+title: "Outside Forests"
+format: html
+editor: visual
+---
+
+## Quarto
+
+Quarto enables you to weave together content and executable code into a finished document. To learn more about Quarto see <https://quarto.org>.
+
+## Running Code
+
+When you click the **Render** button a document will be generated that includes both content and the output of embedded code. You can embed code like this:
+
+```{r}
+
+library(here)
+library(terra)
+library(sf)
+library(readr)
+library(dplyr)
+library(digest)
+library(data.table)
+
+rawdir = here("results","data", "raw_data")
+lp = fread(file.path(rawdir, "Predict_LP/Predict_LP.csv"), nrows = 5)
+out = fread(file.path(rawdir, "Outside_LP/Outside_LP.csv"), nrows = 5)
+nlp = fread(file.path(rawdir, "share_lynx/out_LP_forest/out_LP_forest.csv"), nrows = 5)
+wisl <- fread(file.path(rawdir,"share_lynx/WISL_martwe_drewno_clean_v3/WISL_martwe_drewno_clean_v3.csv"), nrows = 5)
+
+names(lp)
+names(out)
+names(nlp)
+names(wisl)
+```
+
+You can add options to executable code like this
+
+```{r}
+#| echo: false
+# ============================================================
+# Prepare stand data for lynx HQI
+# ============================================================
+
+library(data.table)
+library(dplyr)
+library(sf)
+
+root <- "H:/pl_forest_conn/PL_ForestConnectivity/results/data/raw_data"
+
+# ---- inputs -------------------------------------------------
+
+lp    <- fread(file.path(root, "Predict_LP/Predict_LP.csv"))
+out   <- fread(file.path(root, "Outside_LP/Outside_LP.csv"))
+nlp   <- fread(file.path(root, "share_lynx/out_LP_forest/out_LP_forest.csv"))
+grid5 <- fread(file.path(root, "share_lynx/share_lynx/data/lynx_grid5km.csv"))
+
+forest_edit <- st_read(
+  file.path(root, "results/data/raw_data/pl_forest_edit.gpkg"),
+  quiet = TRUE
+)
+
+# ---- helper: standardize forest address ---------------------
+
+clean_address <- function(x)
+  tolower(gsub("\\s+", "", trimws(as.character(x))))
+
+# ============================================================
+# 1. STATE FORESTS
+# ============================================================
+
+lp <- lp |>
+  filter(is_stand == 1) |>
+  transmute(
+    sid, adress_for, E, N, b_area,
+    nadl_id, kraina_cd,
+    gat1, gat_wiek, sh_igl,
+    tsl_lok, tsl_tro, tsl_wilg,
+    age = coalesce(age, b_age1),
+    dw = mu_hat,
+    src = 1L,
+    own_g = 0L
+  )
+
+# ============================================================
+# 2. FORESTS OUTSIDE STATE FORESTS
+#    recover address + dominant-species share
+# ============================================================
+
+nlp_att <- nlp |>
+  transmute(
+    sid = subarea_id,
+    adress_for,
+    sh1 = suppressWarnings(as.numeric(part_cd) / 10)
+  )
+
+out <- out |>
+  filter(is_stand == 1) |>
+  left_join(nlp_att, by = "sid") |>
+  transmute(
+    sid, adress_for, E, N, b_area,
+    nadl_id, kraina_cd,
+    gat1, gat_wiek, sh1,
+    tsl_lok, tsl_tro, tsl_wilg,
+    age,
+    dw = mu_red,
+    src = 2L,
+    own_g
+  )
+
+# ============================================================
+# 3. COMBINE ALL STANDS
+# ============================================================
+lp <- lp |>
+  mutate(own_g = as.integer(own_g))
+
+out <- out |>
+  mutate(own_g = as.integer(own_g))
+
+stands <- bind_rows(lp, out) |>
+  mutate(
+    address_key = clean_address(adress_for),
+    uid = row_number()
+  ) |>
+  filter(!is.na(E), !is.na(N), b_area > 0)
+
+# ============================================================
+# 4. STOCKING + UNDERSTORY FROM forest_edit
+# ============================================================
+
+zadrz <- forest_edit |>
+  st_drop_geometry() |>
+  transmute(
+    address_key = clean_address(adress_for),
+    zadrz_drzew = suppressWarnings(as.numeric(zadrz_DRZEW)),
+    zadrz_podsz = suppressWarnings(as.numeric(zadrz_PODSZ))
+  ) |>
+  filter(!is.na(address_key), address_key != "") |>
+  group_by(address_key) |>
+  summarise(
+    zadrz_drzew = first(na.omit(zadrz_drzew), default = NA_real_),
+    zadrz_podsz = first(na.omit(zadrz_podsz), default = NA_real_),
+    .groups = "drop"
+  )
+
+stands <- stands |>
+  left_join(zadrz, by = "address_key") |>
+  mutate(zadrz_ok = !is.na(zadrz_drzew) | !is.na(zadrz_podsz))
+
+# ============================================================
+# 5. ADD 5-km LANDSCAPE SCORES
+# ============================================================
+
+G5X0 <- 171677.5552
+G5Y0 <- 130019.145
+
+stands <- stands |>
+  mutate(
+    ix = floor((E - G5X0) / 5000),
+    iy = floor((N - G5Y0) / 5000)
+  ) |>
+  left_join(
+    grid5 |>
+      select(
+        ix, iy, patch_km2,
+        g_patch, g_forest, g_land,
+        g_built, g_road, h_drop
+      ),
+    by = c("ix", "iy")
+  )
+
+# ============================================================
+# 6. BASIC CHECKS
+# ============================================================
+
+cat("Total stands:", nrow(stands), "\n")
+cat("LP:", sum(stands$src == 1), "\n")
+cat("Non-LP:", sum(stands$src == 2), "\n")
+cat("Dead wood missing:", sum(is.na(stands$dw)), "\n")
+cat("5-km grid missing:", sum(is.na(stands$g_forest)), "\n")
+cat("Stocking missing:", sum(is.na(stands$zadrz_drzew)), "\n")
+cat("Understory missing:", sum(is.na(stands$zadrz_podsz)), "\n")
+
+# ---- save clean HQI input -----------------------------------
+
+saveRDS(
+  stands,
+  file.path(root, "lynx_hqi/lynx_hqi_stands_input.rds")
+)
+```
+
+The `echo: false` option disables the printing of code (only output is displayed).
