@@ -1,0 +1,985 @@
+---
+title: "Lynx Habitat Quality Index (HQI) — Complete 100 m Workflow"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+execute:
+  enabled: false
+  echo: true
+  warning: false
+  message: true
+editor: source
+---
+
+This Quarto workflow calculates stand-level lynx microhabitat for State Forest and non-State Forest stands, rasterizes microhabitat directly at 100 m, fills only residual forest gaps from the nearest known 100 m microhabitat cell, calculates macrohabitat at the original landscape scales, and creates the final 100 m HQI raster.
+
+`execute.enabled` is set to `false` so rendering the document does not automatically launch the full national raster workflow. Run chunks interactively in RStudio, or change it to `true` when you want Quarto to execute the entire workflow during rendering.
+
+
+## Workflow description
+
+```{r}
+#| label: workflow-description
+# =============================================================================
+# Lynx Habitat Quality Index (HQI) - complete 100 m workflow
+#
+# FINAL DESIGN
+#   1. Calculate LP + non-LP stand microhabitat.
+#   2. Impute missing understory / stocking scores using ecological strata
+#      (same logic as original Stata fill_strata).
+#   3. Join stand microhabitat back to forest polygons and rasterize at 100 m.
+#   4. Fill only residual forest gaps from the nearest known 100 m
+#      microhabitat cell -- NO 1-km averaging of microhabitat.
+#   5. Calculate macrohabitat from the original coarser landscape scales.
+#   6. Transfer macrohabitat to the 100 m forest grid.
+#   7. HQI = MACRO * MICRO^0.6.
+#
+# Stand E/N coordinates: EPSG:2180
+# National forest raster: 100 m, binary 0/1, EPSG:3035
+# =============================================================================
+
+library(data.table)
+library(terra)
+
+# -----------------------------------------------------------------------------
+```
+
+## 0. Paths and settings
+
+```{r}
+#| label: settings
+# -----------------------------------------------------------------------------
+
+root <- "H:/pl_forest_conn/PL_ForestConnectivity/results/data/raw_data"
+outdir <- file.path(root, "lynx_hqi")
+
+stands_file <- file.path(root, "lynx_hqi", "lynx_hqi_stands_input.rds")
+
+# EDIT THIS: binary forest raster in EPSG:3035; forest > 0, non-forest 0/NA
+
+grid5_file  <- file.path(root, "share_lynx/share_lynx/data/lynx_grid5km.csv")
+
+# EDIT THESE PATHS
+forest_file <- file.path(root, "pl_corine_forest100m.tif")
+
+forest_poly_file <- file.path(root, "results/data/raw_data/pl_forest_edit.gpkg")
+
+# Raster outputs
+metrics_file      <- file.path(outdir, "lynx_forest_metrics_1km.tif")
+micro_obs_file    <- file.path(outdir, "lynx_micro_observed_100m.tif")
+micro_file        <- file.path(outdir, "lynx_micro_100m.tif")
+micro_source_file <- file.path(outdir, "lynx_micro_source_100m.tif")
+macro_comp_file   <- file.path(outdir, "lynx_macro_components_100m.tif")
+macro_file        <- file.path(outdir, "lynx_macro_100m.tif")
+hqi_file          <- file.path(outdir, "lynx_hqi_100m.tif")
+hqi_full_file     <- file.path(outdir, "lynx_hqi_100m_full.tif")
+
+REBUILD_METRICS <- TRUE   # TRUE first run; FALSE after metrics_file is built
+
+FMIN      <- 0.50
+WIN       <- 5
+CELL      <- 10000
+HQI_GOOD  <- 0.40
+PATCH_KM2 <- 100
+
+G5X0 <- 171677.5552
+G5Y0 <- 130019.145
+
+# Executed W0 weights in original Stata model
+w <- c(core=.30, land=.30, human=.25, road=.15,
+       cover=.36, age=.12, spec=.06, dens=.06)
+
+terraOptions(memfrac=.7, progress=1)
+
+# -----------------------------------------------------------------------------
+# Helpers
+# -----------------------------------------------------------------------------
+
+pwlin <- function(x, k) {
+  k <- matrix(k, ncol=2, byrow=TRUE)
+  approx(k[,1], k[,2], xout=x, rule=2, ties="ordered")$y
+}
+
+wmean <- function(x, wt) {
+  ok <- is.finite(x) & is.finite(wt) & wt > 0
+  if (any(ok)) weighted.mean(x[ok], wt[ok]) else NA_real_
+}
+
+wrank_w <- function(x, wt) {
+  ans <- rep(NA_real_, length(x))
+  ok <- is.finite(x) & is.finite(wt) & wt > 0
+  if (!any(ok)) return(ans)
+
+  d <- data.table(i=which(ok), x=x[ok], wt=wt[ok])[order(x)]
+  d[, r := (cumsum(wt) - wt/2) / sum(wt)]
+  d[, r := mean(r), by=x]
+  ans[d$i] <- d$r
+  ans
+}
+
+rowmax2 <- function(a, b) {
+  z <- pmax(a, b, na.rm=TRUE)
+  z[is.na(a) & is.na(b)] <- NA_real_
+  z
+}
+
+clean_address <- function(x)
+  tolower(gsub("\\s+", "", trimws(as.character(x))))
+
+score_understory <- function(x, described) {
+  s <- toupper(trimws(as.character(x)))
+  n <- suppressWarnings(as.numeric(sub(",", ".", s, fixed=TRUE)))
+
+  z <- fifelse(!is.na(n) & n < .10, .05,
+       fifelse(!is.na(n) & n < .35, .30,
+       fifelse(!is.na(n) & n < .70, 1.00,
+       fifelse(!is.na(n), .50, NA_real_))))
+
+  z[is.na(z) & grepl("^(BR|BRAK|NIE)", s)] <- .05
+  z[is.na(z) & grepl("^(RZ|POJ|LUŹ|LUZ|PRZ|SŁ|SL|MAŁ)", s)] <- .30
+  z[is.na(z) & grepl("^(UM|ŚR|SR|KĘP|KEP|GR|CZ)", s)] <- 1.00
+  z[is.na(z) & grepl("^(GĘ|GE|PEŁ|PEL|ZW|SIL|DUŻ|DUZ)", s)] <- .50
+
+  blank <- is.na(x) | s %in% c("", ".", "<NA>", "NA", "NAN", "N/A", "NULL")
+  z[described & is.na(z) & blank] <- .05
+  z[described & is.na(z)] <- .50
+  z[!described] <- NA_real_
+  z
+}
+
+# Original Stata-style ecological-strata filling:
+# only originally observed values contribute to donor means.
+fill_strata <- function(d, var) {
+  obs <- !is.na(d[[var]])
+  d[, (paste0(var, "_imputed")) := !obs]
+
+  groups <- list(
+    c("gat_wiek","agecl","tsl_tro","kraina_cd"),
+    c("gat_wiek","agecl","tsl_tro"),
+    c("gat_wiek","agecl"),
+    "gat_wiek"
+  )
+
+  for (g in groups) {
+    g <- intersect(g, names(d))
+    if (!length(g) || !anyNA(d[[var]])) next
+
+    m <- d[obs, .(m=mean(get(var), na.rm=TRUE)), by=g][is.finite(m)]
+    if (!nrow(m)) next
+
+    ii <- which(is.na(d[[var]]))
+    x <- d[[var]]
+    x[ii] <- m[d[ii, ..g], on=g]$m
+    set(d, j=var, value=x)
+  }
+
+  if (anyNA(d[[var]])) {
+    m <- mean(d[[var]][obs], na.rm=TRUE)
+    d[is.na(get(var)), (var) := m]
+  }
+
+  invisible(d)
+}
+
+# Fill small gaps in COARSE raster predictors only.
+fill_coarse <- function(r, maskr, n=8) {
+  r <- mask(r, maskr)
+  for (i in seq_len(n)) {
+    z <- focal(r, w=3, fun=mean, na.rm=TRUE)
+    r2 <- cover(r, z)
+    r2 <- mask(r2, maskr)
+    if (global(is.na(r2) & !is.na(maskr), "sum", na.rm=TRUE)[1,1] == 0) {
+      r <- r2
+      break
+    }
+    r <- r2
+  }
+  r
+}
+
+# Fill residual forest gaps DIRECTLY ON THE 100-M GRID.
+#
+# gridDist(..., nearest=TRUE) returns the cell number of the nearest target.
+# We then copy the microhabitat value from that 100-m source cell.
+# No 1-km aggregation or averaging occurs here.
+nearest_fill_100m <- function(x, forest_mask, filename) {
+
+  message("Filling missing forest microhabitat...")
+
+  # Known micro = original value
+  # Missing forest = -9999
+  # Non-forest = NA
+  work <- ifel(
+    !is.na(forest_mask),
+    ifel(is.na(x), -9999, x),
+    NA
+  )
+
+  # Only calculate nearest values for missing forest cells
+  fill <- terra::distance(
+    work,
+    target = -9999,
+    values = TRUE
+  )
+
+  # Keep observed micro values, fill only missing forest
+  out <- terra::cover(x, fill)
+  out <- terra::mask(out, forest_mask)
+
+  writeRaster(
+    out,
+    filename,
+    overwrite = TRUE,
+    datatype = "FLT4S",
+    gdal = c("COMPRESS=LZW", "TILED=YES")
+  )
+
+  rm(work, fill)
+  gc()
+
+  out
+}
+
+to100 <- function(r, template100) {
+  y <- disagg(r, fact=10, method="near")
+  y <- resample(y, template100, method="near")
+  mask(y, template100)
+}
+
+# =============================================================================
+```
+
+## 1. Read prepared LP + non-LP stand data
+
+```{r}
+#| label: read-stands
+# =============================================================================
+
+st <- as.data.table(readRDS(stands_file))
+
+req <- c(
+  "sid","E","N","b_area","src","own_g","age","gat1","gat_wiek",
+  "tsl_lok","tsl_tro","dw","zadrz_drzew","zadrz_podsz",
+  "patch_km2","g_patch","g_forest","g_land","g_built","g_road","h_drop"
+)
+
+if (length(m <- setdiff(req, names(st))))
+  stop("Missing stand columns: ", paste(m, collapse=", "))
+
+num <- intersect(
+  c("E","N","b_area","age","gat1","gat_wiek","tsl_lok","tsl_tro",
+    "dw","zadrz_drzew","patch_km2","g_patch","g_forest","g_land",
+    "g_built","g_road","h_drop","sh_igl","sh1"),
+  names(st)
+)
+
+st[, (num) := lapply(.SD, function(x) suppressWarnings(as.numeric(x))),
+   .SDcols=num]
+
+st <- st[is.finite(E) & is.finite(N) & is.finite(b_area) & b_area > 0]
+st[, agecl := pmin(floor(age/20), 7)]
+
+if (!"zadrz_ok" %in% names(st))
+  st[, zadrz_ok := !is.na(zadrz_drzew) | !is.na(zadrz_podsz)]
+
+# =============================================================================
+```
+
+## 2. National 100-m forest raster + 1-km landscape metrics
+
+```{r}
+#| label: forest-landscape-metrics
+# =============================================================================
+
+fr <- rast(forest_file)[[1]]
+
+if (!grepl("3035|LAEA Europe", crs(fr), ignore.case=TRUE))
+  stop("forest_file must be EPSG:3035")
+
+if (!all(round(res(fr), 6) == c(100,100)))
+  stop("forest_file must have 100 x 100 m cells")
+
+# Forest pixels = 1; non-forest = NA
+forest100 <- ifel(fr > 0, 1, NA)
+names(forest100) <- "forest"
+
+if (REBUILD_METRICS || !file.exists(metrics_file)) {
+
+  message("Building 1-km forest landscape metrics...")
+
+  # Actual forest proportion in each 1-km cell
+  ffrac <- aggregate(
+    ifel(is.na(fr), NA, fr > 0),
+    fact=10,
+    fun=mean,
+    na.rm=TRUE
+  )
+  names(ffrac) <- "forest_frac"
+
+  # Original >=50% rule for contiguous forest cells
+  fcell <- ifel(ffrac >= FMIN, 1, NA)
+  pid <- patches(fcell, directions=4)
+
+  # Forest area of each connected complex [km2]
+  z <- zonal(ffrac, pid, "sum", na.rm=TRUE)
+  comp <- subst(pid, z[[1]], z[[2]])
+  names(comp) <- "comp_km2"
+
+  # Distance to edge:
+  nonforest <- ifel(is.na(ffrac), NA, ifel(is.na(fcell), 1, NA))
+  dedge <- distance(nonforest) / 1000 - 0.5
+  # SpatRaster-safe replacement for pmax(dedge, 0)
+  dedge <- ifel(dedge < 0, 0, dedge)
+    # <50%-forest cells act as the non-forest edge.
+  dedge <- ifel(is.na(ffrac), NA, ifel(!is.na(fcell), dedge, 0))
+  names(dedge) <- "dedge_km"
+
+  # Core forest area per complex (>~1 km from edge)
+  corefrac <- ifel(!is.na(fcell) & dedge >= 1.5, ffrac, 0)
+  zc <- zonal(corefrac, pid, "sum", na.rm=TRUE)
+  ccore <- subst(pid, zc[[1]], zc[[2]])
+  names(ccore) <- "compcore_km2"
+
+  # Forest share in original 11 x 11 km window
+  fwin <- focal(
+    ffrac,
+    w=matrix(1, 2*WIN+1, 2*WIN+1),
+    fun=mean,
+    na.rm=TRUE
+  )
+  names(fwin) <- "fsh_win"
+
+  fm <- c(ffrac, comp, ccore, dedge, fwin)
+
+  writeRaster(
+    fm, metrics_file,
+    overwrite=TRUE,
+    datatype="FLT4S",
+    gdal=c("COMPRESS=LZW","TILED=YES")
+  )
+
+} else {
+  fm <- rast(metrics_file)
+}
+
+# Any 1-km cell containing forest
+forest1 <- ifel(fm$forest_frac > 0, 1, NA)
+
+rm(ffrac, fcell, pid, z, comp, nonforest, dedge,
+   corefrac, zc, ccore, fwin)
+
+# =============================================================================
+```
+
+## 3. Extract 1-km landscape metrics to stands
+
+```{r}
+#| label: extract-landscape-to-stands
+# =============================================================================
+
+p2180 <- vect(st[, .(E,N)], geom=c("E","N"), crs="EPSG:2180")
+p3035 <- project(p2180, "EPSG:3035")
+
+xy <- crds(p3035)
+st[, `:=`(E3035=xy[,1], N3035=xy[,2])]
+
+x <- as.data.table(extract(fm, p3035, ID=FALSE))
+for (v in names(x)) set(st, j=v, value=x[[v]])
+
+rm(p2180, p3035, xy, x)
+gc()
+# =============================================================================
+```
+
+## 4. Stand-level microhabitat: LP + non-LP
+
+```{r}
+#| label: stand-microhabitat
+# =============================================================================
+
+gat_lookup <- rbind(
+  lp[,  .(sid, gat1)],
+  out[, .(sid, gat1)]
+)
+
+st[, gat1 := NULL]
+st <- merge(
+  st,
+  gat_lookup,
+  by = "sid",
+  all.x = TRUE,
+  sort = FALSE
+)
+
+table(st$gat1, useNA = "ifany")
+# Understory / regeneration.
+# Missing non-LP information is estimated using ecological strata.
+st[, f_podsz := score_understory(zadrz_podsz, zadrz_ok)]
+
+if ("zadrz_podr" %in% names(st)) {
+  st[, f_podr := score_understory(zadrz_podr, zadrz_ok)]
+  st[, f_under := rowmax2(f_podsz, f_podr)]
+} else {
+  st[, f_under := f_podsz]
+}
+
+fill_strata(st, "f_under")
+
+# Terrain ruggedness
+st[, r_rugg := wrank_w(h_drop, b_area)]
+st[, f_rugg := pwlin(r_rugg, c(.5,.2, .9,1))]
+
+# Dead wood:
+# LP mu_hat and non-LP mu_red were already combined upstream as dw.
+st[, f_dw := pwlin(dw, c(5,.2, 20,.6, 50,1))]
+st[, f_dw6 := pmin(f_dw, .6)]
+
+# Stalking cover
+st[, f_cover := rowmax2(f_under, f_dw6)]
+upland <- !is.na(st$tsl_lok) & st$tsl_lok >= 2
+st[upland, f_cover := rowmax2(f_cover, f_rugg)]
+
+# Age
+st[, f_age := fcase(
+  is.na(age), NA_real_,
+  age <= 10,  .60,
+  age <= 30, 1.00,
+  age <= 60,  .70,
+  age <= 100, .40,
+  default=.60
+)]
+
+
+# Species composition
+if (!"sh_igl" %in% names(st)) st[, sh_igl := NA_real_]
+if (!"sh1" %in% names(st))    st[, sh1 := NA_real_]
+
+# Default species score
+st[, f_spec := 1]
+
+# Pine / larch dominated
+st[gat1 == "sosna, modrzew" &
+  src == 1 &
+  (sh_igl >= .8 | is.na(sh_igl)),
+  f_spec := .5]
+
+st[gat1 == "sosna, modrzew" &
+  src == 2 &
+  (sh1 >= .8 | is.na(sh1)),
+  f_spec := .5]
+
+# Spruce / fir
+st[gat1 %in% c("świerk", "jodła, daglezja"),
+  f_spec := .8]
+
+# Tree stocking:
+# missing non-LP values are estimated using ecological strata.
+st[zadrz_drzew <= 0 | zadrz_drzew > 2, zadrz_drzew := NA_real_]
+st[, f_dens := pwlin(zadrz_drzew, c(.3,.6, .7,1))]
+st[zadrz_ok == FALSE | is.na(zadrz_ok), f_dens := NA_real_]
+fill_strata(st, "f_dens")
+
+# Final stand microhabitat score
+for (v in c("cover","age","spec","dens"))
+  st[, (paste0("l_",v)) := log(pmax(get(paste0("f_",v)), .01))]
+
+st[, micro := exp(
+  (.36*l_cover + .12*l_age + .06*l_spec + .06*l_dens) / .60
+)]
+
+# Flag stand estimates that used ecological-strata imputation
+st[, micro_imputed := f_under_imputed | f_dens_imputed]
+
+summary(st$f_spec)
+summary(st$f_dens)
+summary(st$micro)
+
+sum(!is.na(st$micro))
+# =============================================================================
+```
+
+## 5. Stand-level macrohabitat and HQI
+
+```{r}
+#| label: stand-macro-hqi
+# =============================================================================
+
+st[, core_km2 := fifelse(!is.na(patch_km2), patch_km2, comp_km2)]
+
+st[, f_core := g_patch]
+st[is.na(f_core),
+   f_core := pwlin(
+     comp_km2,
+     c(25,0, 25.001,.05, 50,.15, 100,.5, 200,.8, 400,1)
+   )]
+
+st[, core_pos := !is.na(f_core) & f_core > 0]
+
+# Population unavailable: original code falls back to g_built.
+st[, `:=`(
+  f_human = g_built,
+  f_road  = g_road
+)]
+
+st[, f_edge :=
+     pwlin(dedge_km, c(0,.1, .5,.4, 1.5,.8, 2.5,1))]
+
+st[, f_share :=
+     pwlin(100*fsh_win, c(20,.05, 40,.4, 60,.8, 75,1))]
+
+st[, f_land :=
+     fifelse(
+       !is.na(g_forest) & !is.na(g_land),
+       (g_forest * g_land * f_edge)^(1/3),
+       sqrt(f_edge * f_share)
+     )]
+
+for (v in c("core","land","human","road"))
+  st[, (paste0("l_",v)) := log(pmax(get(paste0("f_",v)), .01))]
+
+st[, macro :=
+     exp(.30*l_core + .30*l_land + .25*l_human + .15*l_road) * core_pos]
+
+st[, hqi := macro * micro^.60]
+
+st[, patch_ok :=
+     fifelse(
+       is.na(hqi), NA,
+       hqi >= HQI_GOOD & core_km2 >= PATCH_KM2
+     )]
+
+# =============================================================================
+```
+
+## 6. Join stand microhabitat back to forest polygons
+
+```{r}
+#| label: join-micro-to-polygons
+# =============================================================================
+
+message("Joining microhabitat to forest polygons...")
+
+#Changed from vect(forest_poly_file)
+poly <- vect(forest_edit)
+
+available <- intersect(c("subarea_id","sid","adress_for"), names(poly))
+if (!length(available))
+  stop("forest polygons need subarea_id/sid and/or adress_for")
+
+poly = poly[, available]
+pa = as.data.table(values(poly))
+
+pa[, `:=`(
+  micro_poly = NA_real_,
+  micro_class = NA_integer_
+)]
+
+# ---- ID join ----------------------------------------------------------------
+idcol <- intersect(c("subarea_id","sid"), names(pa))
+
+if (length(idcol)) {
+  idcol <- idcol[1]
+
+  lk <- st[!is.na(sid), .(
+    micro_stand = wmean(micro, b_area),
+    imp = as.integer(any(micro_imputed, na.rm=TRUE))
+  ), by=.(key=as.character(sid))]
+
+  idx <- match(as.character(pa[[idcol]]), lk$key)
+  pa$micro_poly  <- lk$micro_stand[idx]
+  pa$micro_class <- lk$imp[idx]
+}
+
+# ---- Address fallback --------------------------------------------------------
+if ("adress_for" %in% names(pa) && "adress_for" %in% names(st)) {
+
+  lk <- st[
+    !is.na(adress_for) & clean_address(adress_for) != "",
+    .(
+      micro_stand = wmean(micro, b_area),
+      imp = as.integer(any(micro_imputed, na.rm=TRUE))
+    ),
+    by=.(key=clean_address(adress_for))
+  ]
+
+  idx <- match(clean_address(pa$adress_for), lk$key)
+  use <- is.na(pa$micro_poly) & !is.na(idx)
+
+  pa$micro_poly[use]  <- lk$micro_stand[idx[use]]
+  pa$micro_class[use] <- lk$imp[idx[use]]
+}
+
+poly$micro_poly  <- pa$micro_poly
+poly$micro_class <- pa$micro_class
+
+# Raster operations remain in EPSG:3035
+poly <- project(poly, "EPSG:3035")
+
+# =============================================================================
+```
+
+## 7. Rasterize stand microhabitat directly at 100 m
+
+```{r}
+#| label: rasterize-micro-100m
+# =============================================================================
+
+message("Rasterizing stand microhabitat at 100 m...")
+
+micro_obs <- rasterize(
+  poly,
+  forest100,
+  field="micro_poly",
+  fun="mean",
+  background=NA,
+  filename=micro_obs_file,
+  overwrite=TRUE,
+  wopt=list(
+    datatype="FLT4S",
+    gdal=c("COMPRESS=LZW","TILED=YES")
+  )
+)
+
+micro_obs <- mask(micro_obs, forest100)
+names(micro_obs) <- "micro_observed"
+
+# 0 = stand polygon with no understory/stocking imputation
+# 1 = stand polygon with ecological-strata imputation
+source_obs <- rasterize(
+  poly,
+  forest100,
+  field="micro_class",
+  fun="max",
+  background=NA
+)
+source_obs <- mask(source_obs, forest100)
+
+saveRDS(st, file.path(root, "st_checkpoint.rds"))
+saveRDS(micro_obs, file.path(root, "micro_obs_checkpoint.rds"))
+# =============================================================================
+```
+
+## 8. Fill residual microhabitat gaps at 100 m
+
+```{r}
+#| label: fill-micro-gaps-100m
+# =============================================================================
+
+# IMPORTANT:
+# This operates directly on the original 100-m grid.
+# There is no aggregation of microhabitat to 1 km.
+micro100 <- nearest_fill_100m(
+  micro_obs,
+  forest100,
+  micro_file
+)
+names(micro100) <- "micro"
+writeRaster(micro100, file.path(root, "micro100.tif"))
+# Source raster:
+# 0 = stand polygon, direct stand micro components
+# 1 = stand polygon with ecological-strata imputation
+# 2 = no stand micro value; nearest known 100-m microhabitat used
+sv <- values(source_obs, mat=FALSE)
+fv <- values(forest100, mat=FALSE)
+
+sv[is.na(sv) & !is.na(fv)] <- 2L
+
+micro_source100 <- setValues(rast(forest100), sv)
+micro_source100 <- mask(micro_source100, forest100)
+names(micro_source100) <- "micro_source"
+
+writeRaster(
+  micro_source100,
+  micro_source_file,
+  overwrite=TRUE,
+  datatype="INT1U",
+  gdal=c("COMPRESS=LZW","TILED=YES")
+)
+
+rm(sv, fv, source_obs)
+gc()
+
+# =============================================================================
+```
+
+## 9. Build complete macrohabitat raster
+
+```{r}
+#| label: macrohabitat-raster
+# =============================================================================
+
+g5 <- fread(grid5_file)
+
+gvars <- c("g_patch","g_forest","g_land","g_built","g_road")
+
+if (length(m <- setdiff(c("ix","iy",gvars), names(g5))))
+  stop("Missing grid5 columns: ", paste(m, collapse=", "))
+
+# Reconstruct centers of the original 5-km EPSG:2180 grid
+g5[, `:=`(
+  x = G5X0 + (ix + .5)*5000,
+  y = G5Y0 + (iy + .5)*5000
+)]
+
+gbase <- rast(
+  xmin=G5X0 + min(g5$ix)*5000,
+  xmax=G5X0 + (max(g5$ix)+1)*5000,
+  ymin=G5Y0 + min(g5$iy)*5000,
+  ymax=G5Y0 + (max(g5$iy)+1)*5000,
+  resolution=5000,
+  crs="EPSG:2180"
+)
+
+gp <- vect(
+  g5[, c("x","y",gvars), with=FALSE],
+  geom=c("x","y"),
+  crs="EPSG:2180"
+)
+
+gr <- NULL
+
+for (v in gvars) {
+  r <- rasterize(gp, gbase, field=v)
+  names(r) <- v
+  gr <- if (is.null(gr)) r else c(gr, r)
+}
+
+# Move the 5-km scores onto the 1-km EPSG:3035 forest grid
+g1 <- project(gr, fm$forest_frac, method="near")
+
+# Fill only residual border gaps in the coarse macro predictors
+for (v in names(g1))
+  g1[[v]] <- fill_coarse(g1[[v]], forest1)
+
+# Core score
+f_core1 <- g1$g_patch
+
+fc <- app(
+  fm$comp_km2,
+  function(x)
+    pwlin(x, c(25,0, 25.001,.05, 50,.15, 100,.5, 200,.8, 400,1))
+)
+
+f_core1 <- cover(f_core1, fc)
+names(f_core1) <- "f_core"
+
+# Edge / landscape score
+f_edge1 <- app(
+  fm$dedge_km,
+  function(x)
+    pwlin(x, c(0,.1, .5,.4, 1.5,.8, 2.5,1))
+)
+
+f_share1 <- app(
+  fm$fsh_win,
+  function(x)
+    pwlin(100*x, c(20,.05, 40,.4, 60,.8, 75,1))
+)
+
+f_land1 <- ifel(
+  !is.na(g1$g_forest) & !is.na(g1$g_land),
+  (g1$g_forest * g1$g_land * f_edge1)^(1/3),
+  sqrt(f_edge1 * f_share1)
+)
+names(f_land1) <- "f_land"
+
+f_human1 <- g1$g_built
+f_road1  <- g1$g_road
+names(f_human1) <- "f_human"
+names(f_road1)  <- "f_road"
+
+
+# =============================================================================
+```
+
+## 10. Transfer macro components to 100 m
+
+```{r}
+#| label: macro-components-100m
+# =============================================================================
+
+message("Creating 100-m macrohabitat component rasters...")
+
+f_core100  <- to100(f_core1,  forest100)
+f_land100  <- to100(f_land1,  forest100)
+f_human100 <- to100(f_human1, forest100)
+f_road100  <- to100(f_road1,  forest100)
+
+macro_components100 <- c(
+  f_core100,
+  f_land100,
+  f_human100,
+  f_road100
+)
+
+names(macro_components100) <- c(
+  "f_core","f_land","f_human","f_road"
+)
+
+writeRaster(
+  macro_components100,
+  macro_comp_file,
+  overwrite=TRUE,
+  datatype="FLT4S",
+  gdal=c("COMPRESS=LZW","TILED=YES")
+)
+
+safe_log <- function(r)
+  log(ifel(r < .01, .01, r))
+
+macro100 <- exp(
+  .30*safe_log(f_core100) +
+  .30*safe_log(f_land100) +
+  .25*safe_log(f_human100) +
+  .15*safe_log(f_road100)
+)
+
+macro100 <- ifel(f_core100 > 0, macro100, 0)
+macro100 <- mask(macro100, forest100)
+names(macro100) <- "macro"
+
+writeRaster(
+  macro100,
+  macro_file,
+  overwrite=TRUE,
+  datatype="FLT4S",
+  gdal=c("COMPRESS=LZW","TILED=YES")
+)
+
+# =============================================================================
+```
+
+## 11. Final 100-m HQI
+
+```{r}
+#| label: final-hqi-100m
+# =============================================================================
+
+message("Creating final 100-m HQI...")
+
+hqi100 <- macro100 * micro100^.60
+hqi100 <- mask(hqi100, forest100)
+names(hqi100) <- "hqi"
+
+# Forest-only product: non-forest = NA
+writeRaster(
+  hqi100,
+  hqi_file,
+  overwrite=TRUE,
+  datatype="FLT4S",
+  gdal=c("COMPRESS=LZW","TILED=YES")
+)
+
+# Full raster product: non-forest = 0
+hqi_full <- ifel(fr > 0, hqi100, 0)
+names(hqi_full) <- "hqi"
+
+writeRaster(
+  hqi_full,
+  hqi_full_file,
+  overwrite=TRUE,
+  datatype="FLT4S",
+  gdal=c("COMPRESS=LZW","TILED=YES")
+)
+
+# =============================================================================
+```
+
+## 12. QA: verify complete forest coverage
+
+```{r}
+#| label: qa-coverage
+# =============================================================================
+
+nforest <- global(!is.na(forest100), "sum", na.rm=TRUE)[1,1]
+nmicro  <- global(!is.na(micro100),  "sum", na.rm=TRUE)[1,1]
+nmacro  <- global(!is.na(macro100),  "sum", na.rm=TRUE)[1,1]
+nhqi    <- global(!is.na(hqi100),    "sum", na.rm=TRUE)[1,1]
+
+cat(
+  "\n100-m raster coverage\n",
+  "---------------------\n",
+  "Forest pixels: ", nforest, "\n",
+  "Micro pixels:  ", nmicro,  sprintf(" (%.2f%%)\n", 100*nmicro/nforest),
+  "Macro pixels:  ", nmacro,  sprintf(" (%.2f%%)\n", 100*nmacro/nforest),
+  "HQI pixels:    ", nhqi,    sprintf(" (%.2f%%)\n", 100*nhqi/nforest),
+  sep=""
+)
+
+cat("\nMicrohabitat source classes:\n")
+print(freq(micro_source100))
+
+if (nhqi < nforest)
+  warning(
+    nforest - nhqi,
+    " forest pixels still lack HQI. Check macro/grid5 coverage."
+  )
+
+# =============================================================================
+```
+
+## 13. Stand and 10-km summary outputs
+
+```{r}
+#| label: summary-outputs
+# =============================================================================
+
+summary_group <- function(d, by=NULL)
+  d[, .(
+    area_ha=sum(b_area, na.rm=TRUE),
+    hqi=wmean(hqi,b_area),
+    macro=wmean(macro,b_area),
+    micro=wmean(micro,b_area),
+    pct_good=100*wmean(as.numeric(hqi >= HQI_GOOD),b_area),
+    pct_patch=100*wmean(as.numeric(patch_ok),b_area),
+    pct_under_imputed=100*wmean(as.numeric(f_under_imputed),b_area),
+    pct_dens_imputed=100*wmean(as.numeric(f_dens_imputed),b_area)
+  ), by=by]
+
+national <- summary_group(st)
+qa_owner <- summary_group(st, "own_g")
+qa_source <- summary_group(st, "src")
+
+st[, `:=`(
+  cx=floor(E/CELL),
+  cy=floor(N/CELL)
+)]
+
+cells <- st[!is.na(hqi), .(
+  forest_ha=sum(b_area, na.rm=TRUE),
+  eff_ha=sum(b_area*hqi, na.rm=TRUE),
+  patch_ha=sum(b_area*as.numeric(patch_ok), na.rm=TRUE),
+  hqi=wmean(hqi,b_area),
+  macro=wmean(macro,b_area),
+  micro=wmean(micro,b_area)
+), by=.(cx,cy)]
+
+cell_ha <- (CELL/100)^2
+
+cells[, `:=`(
+  hab_pct=100*eff_ha/cell_ha,
+  patch_pct=100*patch_ha/cell_ha,
+  E=(cx+.5)*CELL,
+  N=(cy+.5)*CELL
+)]
+
+saveRDS(st,    file.path(outdir, "lynx_hqi_stands.rds"))
+saveRDS(cells, file.path(outdir, "lynx_hqi_cells.rds"))
+
+fwrite(st,        file.path(outdir, "lynx_hqi_stands.csv"))
+fwrite(cells,     file.path(outdir, "lynx_hqi_cells.csv"))
+fwrite(national,  file.path(outdir, "lynx_hqi_national.csv"))
+fwrite(qa_owner,  file.path(outdir, "lynx_hqi_by_owner.csv"))
+fwrite(qa_source, file.path(outdir, "lynx_hqi_by_source.csv"))
+
+message(
+  "\nDone.\n",
+  "Final forest HQI: ", hqi_file, "\n",
+  "Final full raster: ", hqi_full_file, "\n",
+  "Microhabitat: ", micro_file, "\n",
+  "Micro source QA: ", micro_source_file, "\n",
+  "Macrohabitat: ", macro_file
+)
+```

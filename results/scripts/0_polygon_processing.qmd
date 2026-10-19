@@ -69,6 +69,7 @@ duplicate_cols  # Review columns to remove
 forest_joined = forest_joined %>%
   dplyr::select(-dplyr::all_of(duplicate_cols))
 
+rm(forest, csv, csv_id, gpkg_id, valid_csv, valid_gpkg)
 ```
 
 After data joining then we can remove other low quality data fields and sort by specific variables of interest.
