@@ -617,6 +617,9 @@ poly$micro_class <- pa$micro_class
 # Raster operations remain in EPSG:3035
 poly <- project(poly, "EPSG:3035")
 
+
+rm(pa, lk, idx)
+gc()
 # =============================================================================
 ```
 
@@ -756,8 +759,7 @@ for (v in names(g1))
 # Core score
 f_core1 <- g1$g_patch
 
-fc <- app(
-  fm$comp_km2,
+fc <- app(fm$comp_km2,
   function(x)
     pwlin(x, c(25,0, 25.001,.05, 50,.15, 100,.5, 200,.8, 400,1))
 )
@@ -790,6 +792,8 @@ f_road1  <- g1$g_road
 names(f_human1) <- "f_human"
 names(f_road1)  <- "f_road"
 
+rm(g5, gp, gbase, gr)
+gc()
 
 # =============================================================================
 ```

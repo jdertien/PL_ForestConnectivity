@@ -1,0 +1,153 @@
+---
+title: "HQI to Resistance Surface"
+format: html
+editor: visual
+---
+
+## All Other Land Use Resistance
+
+We need to add in the resistances posed by all the other land uses. We will reclassify a CORINE land cover layer, add weighted distance to forest resistance and then combine the forest resistance with all other land uses resistance.
+
+```{r}
+
+lulc = rast(file.path(root, "pl_corinelclu_100m.tif"))
+
+rcl <- matrix(c(
+   1, 1000,  # Continuous urban fabric
+   2,  975,  # Discontinuous urban fabric
+   3, 1000,  # Industrial/commercial units
+   4, 1000,  # Road/rail networks
+   5, 1000,  # Port areas
+   6, 1000,  # Airports
+   7, 1000,  # Mineral extraction sites
+   8, 1000,  # Dump sites
+   9, 1000,  # Construction sites
+  10,  850,  # Green urban areas
+  11, 1000,  # Sport/leisure facilities
+
+  12,  775,  # Non-irrigated arable land
+  13,  825,  # Permanently irrigated land
+  14,  850,  # Rice fields
+  15,  850,  # Vineyards
+  16,  750,  # Fruit trees/berry plantations
+  17,  700,  # Olive groves
+  18,  800,  # Pastures
+  19,  700,  # Annual + permanent crops
+  20,  850,  # Complex cultivation patterns
+  21,  650,  # Agriculture + natural vegetation
+  22,  600,  # Agroforestry
+
+  23,  500,  # Broad-leaved forest -- overwritten by HQI
+  24,  500,  # Coniferous forest   -- overwritten by HQI
+  25,  500,  # Mixed forest        -- overwritten by HQI
+
+  26,  600,  # Natural grassland
+  27,  650,  # Moors/heathland
+  28,  600,  # Sclerophyllous vegetation
+  29,  525,  # Transitional woodland/shrub
+  30,  850,  # Beaches/dunes/sand
+  31,  800,  # Bare rock
+  32,  725,  # Sparsely vegetated
+  33,  700,  # Burnt areas
+  34, 1000,  # Glaciers/perpetual snow
+
+  35,  850,  # Inland marshes
+  36,  650,  # Peat bogs
+  37,  800,  # Salt marshes
+  38,  900,  # Salines
+  39,  900,  # Intertidal flats
+
+  40,  800,  # Water courses
+  41, 1000,  # Water bodies
+  42, 1000,  # Coastal lagoons
+  43, 1000,  # Estuaries
+  44, 1000   # Sea/ocean
+), ncol = 2, byrow = TRUE)
+
+base_res <- terra::classify(lulc, rcl)
+
+hqi_min <- global(hqi100, "min", na.rm = TRUE)[1,1]
+hqi_max <- global(hqi100, "max", na.rm = TRUE)[1,1]
+
+forest_res <- 1 + 499 *
+  ((hqi_max - hqi100) / (hqi_max - hqi_min))
+
+forest_res <- clamp(forest_res, 1, 500)
+
+#forest100 = "forest100_1NA.tif"
+dforest = terra::distance(forest100)
+
+dist_penalty = 100 *  terra::clamp(dforest / 3000, 0, 1)
+
+dist_penalty = resample(dist_penalty, base_res, method = "bilinear")
+
+matrix_res = terra::clamp(base_res + dist_penalty, 501, 999)
+
+matrix_res = resample(matrix_res, forest_res, method = "bilinear")
+
+resistance <- terra::ifel(
+  !is.na(forest100),
+  forest_res,
+  matrix_res
+)
+
+writeRaster(resistance, "./results/data/processed/resist/fr1_matrix1.tif")
+
+```
+
+### Human Proximity Resistance
+
+We need to add in more resistance for the proximity of forests to large patches of human habitation. Currently, there is not enough resistance tied to the edge effects from people.
+
+This code block will identify those patches of human use and create a declining impact function (i.e., gradually decreasing we move further into the forest) to apply to the forest resistance layer.
+
+```{r}
+#| echo: false
+
+# Human land-cover classes: CORINE 1-11
+human <- ifel(lulc >= 1 & lulc <= 11, 1, NA)
+
+# Identify contiguous human patches
+human_patch <- patches(human, directions = 8)
+
+# Patch area in km2
+ha <- zonal(
+  cellSize(human_patch, unit = "km"),
+  human_patch,
+  "sum",
+  na.rm = TRUE
+)
+
+# Keep only medium-large human patches
+# Starting suggestion: >= 1 km2
+keep <- ha[ha[,2] >= 1, 1]
+
+human_large <- ifel(
+  human_patch %in% keep,
+  1,
+  NA
+)
+
+# Distance to nearest medium-large human patch
+d_human <- distance(human_large)
+
+# Create a proximity effect that declines to zero at 3km
+human_prox <- 1 - clamp(
+  d_human / 3000,
+  0,
+  1
+)
+
+forest_res_adj <- forest_res +  0.7 * (500 - forest_res) * human_prox
+
+forest_res_adj <- clamp(forest_res_adj, 1, 500)
+
+resistance <- ifel(
+  !is.na(forest100),
+  forest_res_adj,
+  matrix_res
+)
+
+```
+
+The `echo: false` option disables the printing of code (only output is displayed).
