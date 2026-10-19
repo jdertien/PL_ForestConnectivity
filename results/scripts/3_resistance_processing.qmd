@@ -104,23 +104,33 @@ This code block will identify those patches of human use and create a declining 
 ```{r}
 #| echo: false
 
-# Human land-cover classes: CORINE 1-11
-human <- ifel(lulc >= 1 & lulc <= 11, 1, NA)
+# Binary human land cover: CORINE classes 1-11
+human01 <- ifel(lulc >= 1 & lulc <= 11, 1, 0)
 
-# Identify contiguous human patches
-human_patch <- patches(human, directions = 8)
-
-# Patch area in km2
-ha <- zonal(
-  cellSize(human_patch, unit = "km"),
-  human_patch,
-  "sum",
+# Aggregate 100 m -> 500 m
+# proportion of each 500-m cell that is human land cover
+human500 <- aggregate(
+  human01,
+  fact = 5,
+  fun = mean,
   na.rm = TRUE
 )
 
-# Keep only medium-large human patches
-# Starting suggestion: >= 1 km2
-keep <- ha[ha[,2] >= 1, 1]
+# Consider 500-m cells >=25% human as developed
+human500 <- ifel(human500 >= 0.25, 1, NA)
+
+# Connected human patches -- much faster at 500 m
+human_patch <- patches(
+  human500,
+  directions = 8
+)
+
+# Number of 500-m cells per patch
+pf <- freq(human_patch)
+
+# Each 500-m cell = 0.25 km2
+# Keep patches >=1 km2 = at least 4 cells
+keep <- pf$value[pf$count >= 4]
 
 human_large <- ifel(
   human_patch %in% keep,
@@ -129,18 +139,25 @@ human_large <- ifel(
 )
 
 # Distance to nearest medium-large human patch
-d_human <- distance(human_large)
+d_human500 <- distance(human_large)
 
-# Create a proximity effect that declines to zero at 3km
-human_prox <- 1 - clamp(
-  d_human / 3000,
-  0,
-  1
+
+d_human <- resample(
+  d_human500,
+  forest100,
+  method = "bilinear"
 )
 
-forest_res_adj <- forest_res +  0.7 * (500 - forest_res) * human_prox
+human_prox <- 1 - clamp(d_human / 3000,  0,  1)
 
-forest_res_adj <- clamp(forest_res_adj, 1, 500)
+forest_res_adj <- forest_res +
+  0.85 * (600 - forest_res) * human_prox
+
+forest_res_adj <- clamp(
+  forest_res_adj,
+  1,
+  600
+)
 
 resistance <- ifel(
   !is.na(forest100),
@@ -148,6 +165,57 @@ resistance <- ifel(
   matrix_res
 )
 
+writeRaster(resistance, "H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/resist/fr1_2_matrix1.tif")
 ```
 
-The `echo: false` option disables the printing of code (only output is displayed).
+Different thresholds for human patch size
+
+```{r}
+pf <- freq(human_patch)
+
+# 500 m cell = 0.25 km2
+mid_ids   <- pf$value[pf$count >= 4 & pf$count <= 24]  # 1–6 km2
+large_ids <- pf$value[pf$count > 24]                   # >6 km2
+
+human_mid <- ifel(human_patch %in% mid_ids, 1, NA)
+human_large <- ifel(human_patch %in% large_ids, 1, NA)
+
+d_mid500   <- distance(human_mid)
+d_large500 <- distance(human_large)
+
+d_mid <- resample(d_mid500, forest100, method = "bilinear")
+d_large <- resample(d_large500, forest100, method = "bilinear")
+
+prox_mid <- 1 - clamp(d_mid / 3000, 0, 1)
+prox_large <- 1 - clamp(d_large / 3000, 0, 1)
+
+# 1–6 km2 patches:
+# strength 0.7, forest remains within 1–500
+forest_mid <- forest_res +
+  0.70 * (500 - forest_res) * prox_mid
+
+# >6 km2 patches:
+# strength 0.85, forest can increase to 600
+forest_large <- forest_res +
+  0.85 * (600 - forest_res) * prox_large
+
+forest_res_adj <- ifel(
+  forest_large > forest_mid,
+  forest_large,
+  forest_mid
+)
+
+forest_res_adj <- clamp(
+  forest_res_adj,
+  1,
+  600
+)
+
+resistance2 <- ifel(
+  !is.na(forest100),
+  forest_res_adj,
+  matrix_res
+)
+
+writeRaster(resistance2, "H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/resist/fr1_3_matrix1.tif")
+```
