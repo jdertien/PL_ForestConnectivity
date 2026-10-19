@@ -95,6 +95,96 @@ writeRaster(resistance, "./results/data/processed/resist/fr1_matrix1.tif")
 
 ```
 
+
+```{r}
+# =========================================================================
+# TEST 500-m CORE-AREA DEFINITION
+# =========================================================================
+
+# Recreate forest complexes from existing 1-km forest fraction
+fcell <- ifel(
+  fm$forest_frac >= FMIN,
+  1,
+  NA
+)
+
+pid <- patches(
+  fcell,
+  directions = 4
+)
+
+# -------------------------------------------------------------------------
+# Core forest = >=500 m from forest edge
+# -------------------------------------------------------------------------
+
+corefrac500 <- ifel(
+  !is.na(fcell) & fm$dedge_km >= 0.5,
+  fm$forest_frac,
+  0
+)
+
+# Sum core area within each connected forest complex
+zc500 <- zonal(
+  corefrac500,
+  pid,
+  fun = "sum",
+  na.rm = TRUE
+)
+
+compcore500 <- subst(
+  pid,
+  zc500[[1]],
+  zc500[[2]]
+)
+
+names(compcore500) <- "compcore500_km2"
+
+# -------------------------------------------------------------------------
+# Qualifying complexes: >=100 km2 core area
+# -------------------------------------------------------------------------
+
+source500 <- ifel(
+  !is.na(compcore500) & compcore500 >= 100,
+  1,
+  0
+)
+
+# Current 1.5-km-core designation for comparison
+source1500 <- ifel(
+  !is.na(fm$compcore_km2) & fm$compcore_km2 >= 100,
+  1,
+  0
+)
+
+# -------------------------------------------------------------------------
+# Compare potential source area
+# -------------------------------------------------------------------------
+
+area500 <- global(
+  ifel(source500 == 1, fm$forest_frac, 0),
+  "sum",
+  na.rm = TRUE
+)[1,1]
+
+area1500 <- global(
+  ifel(source1500 == 1, fm$forest_frac, 0),
+  "sum",
+  na.rm = TRUE
+)[1,1]
+
+cat(
+  "Potential source forest area:\n",
+  "1.5-km core definition:", round(area1500), "km2\n",
+  "0.5-km core definition:", round(area500), "km2\n",
+  "Increase:", round(area500 - area1500), "km2\n",
+  "Percent increase:",
+  round(100 * (area500 - area1500) / area1500, 1), "%\n"
+)
+
+# Add new metric to fm if you want to keep it
+fm$compcore500_km2 <- compcore500
+```
+
 ### Human Proximity Resistance
 
 We need to add in more resistance for the proximity of forests to large patches of human habitation. Currently, there is not enough resistance tied to the edge effects from people.
@@ -217,5 +307,159 @@ resistance2 <- ifel(
   matrix_res
 )
 
-writeRaster(resistance2, "H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/resist/fr1_3_matrix1.tif")
+writeRaster(resistance2, "H:/pl_forest_conn/PL_ForestConnectivity/results/data/raw_data/omni_input/fr1_3_matrix1.tif")
+```
+
+### Building Source Raster
+
+Having created the resistance raster we now need to designate the source patches that could serve as sources of lynx populations.
+
+```{r}
+# -------------------------------------------------------------------------
+# Omniscape source raster
+# Source patches = forest complexes with >=100 km2 core area
+# Source strength = HQI within qualifying patches
+# -------------------------------------------------------------------------
+
+# ------------------------------------------------------------------------
+# 1. Identify qualifying 1-km forest complexes
+# -------------------------------------------------------------------------
+fm = rast(file.path(outdir, "lynx_forest_metrics_1km.tif"))
+hqi100 = rast(file.path(outdir, "lynx_hqi_100m.tif"))
+forest100          
+          
+source_seed1 <- ifel(
+  !is.na(fm$compcore_km2) & fm$compcore_km2 >= 100,
+  1,
+  0
+)
+
+# Bring qualifying areas to 100 m
+source_seed100 <- disagg(
+  source_seed1,
+  fact = 10,
+  method = "near"
+)
+
+source_seed100 <- resample(
+  source_seed100,
+  forest100,
+  method = "near"
+)
+
+# Keep seeds only on actual forest
+source_seed100 <- ifel(
+  !is.na(forest100) & source_seed100 == 1,
+  1,
+  0
+)
+
+# -------------------------------------------------------------------------
+# 2. Identify connected forest patches at 300 m
+# -------------------------------------------------------------------------
+
+# Convert forest mask to 1/0 before aggregation
+forest01 <- ifel(!is.na(forest100), 1, 0)
+
+# 100 m -> 300 m
+# A 300-m cell is forest if any 100-m forest occurs within it
+forest300 <- aggregate(
+  forest01,
+  fact = 3,
+  fun = "max",
+  na.rm = TRUE
+)
+
+forest300 <- ifel(
+  forest300 > 0,
+  1,
+  NA
+)
+
+# Connected forest patches
+forest_patch300 <- patches(
+  forest300,
+  directions = 4
+)
+
+# -------------------------------------------------------------------------
+# 3. Determine which 300-m forest patches contain qualifying source areas
+# -------------------------------------------------------------------------
+
+seed300 <- resample(
+  source_seed100,
+  forest300,
+  method = "near"
+)
+
+z <- zonal(
+  seed300,
+  forest_patch300,
+  fun = "max",
+  na.rm = TRUE
+)
+
+# Patch IDs containing at least one qualifying >=100 km2 core-area seed
+keep_ids <- z[z[,2] == 1, 1]
+
+# Entire connected forest patch becomes eligible source habitat
+source_patch300 <- subst(
+  forest_patch300,
+  from = keep_ids,
+  to = rep(1, length(keep_ids)),
+  others = 0
+)
+
+# -------------------------------------------------------------------------
+# 4. Return source-patch designation to 100 m
+# -------------------------------------------------------------------------
+
+source_patch100 <- resample(
+  source_patch300,
+  forest100,
+  method = "near"
+)
+
+# 1 = qualifying forest source
+# 0 = everything else
+source_patch100 <- ifel(
+  !is.na(forest100) & source_patch100 == 1,
+  1,
+  0
+)
+
+names(source_patch100) <- "source_patch"
+
+# -------------------------------------------------------------------------
+# 5. Apply local HQI as source strength
+# -------------------------------------------------------------------------
+
+source100 <- ifel(
+  source_patch100 == 1,
+  hqi100,
+  0
+)
+
+names(source100) <- "source"
+
+writeRaster(
+  source_patch100,
+  file.path(rawdir, "./omni_input/lynx_source_patches_100m.tif"),
+  overwrite = TRUE
+)
+
+writeRaster(
+  source100,
+  file.path(rawdir, "./omni_input/lynx_source_100m.tif"),
+  overwrite = TRUE,
+  datatype = "FLT4S",
+  gdal = c("COMPRESS=LZW", "TILED=YES")
+)
+
+rm(
+  source_seed1, source_seed100,
+  forest01, forest300, forest_patch300,
+  seed300, z, keep_ids, source_patch300
+)
+gc()
 ```
