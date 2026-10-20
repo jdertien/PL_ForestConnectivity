@@ -329,7 +329,7 @@ hqi100 = rast(file.path(outdir, "lynx_hqi_100m.tif"))
 forest100          
           
 source_seed1 <- ifel(
-  !is.na(fm$compcore_km2) & fm$compcore_km2 >= 100,
+  !is.na(fm$compcore500_km2) & fm$compcore500_km2 >= 100,
   1,
   0
 )
@@ -444,13 +444,13 @@ names(source100) <- "source"
 
 writeRaster(
   source_patch100,
-  file.path(rawdir, "./omni_input/lynx_source_patches_100m.tif"),
+  file.path(rawdir, "./omni_input/lynx_source500_patches_100m.tif"),
   overwrite = TRUE
 )
 
 writeRaster(
   source100,
-  file.path(rawdir, "./omni_input/lynx_source_100m.tif"),
+  file.path(rawdir, "./omni_input/lynx_source500_100m.tif"),
   overwrite = TRUE,
   datatype = "FLT4S",
   gdal = c("COMPRESS=LZW", "TILED=YES")
