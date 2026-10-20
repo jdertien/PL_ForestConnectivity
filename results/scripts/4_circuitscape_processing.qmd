@@ -1,0 +1,181 @@
+---
+title: "Circuitscape Configuration"
+format: html
+editor: visual
+---
+
+## Process Circuitscape Inputs
+
+When you click the **Render** button a document will be generated that includes both content and the output of embedded code. You can embed code like this:
+
+```{r}
+#| echo: false
+library(readr)
+library(terra)
+library(dplyr)
+library(stringr)
+
+connections = read_csv(file.path(rawdir, "/omni_input/node_pairs.csv"))
+focal = rast(file.path(rawdir, "/omni_input/lynx_nodes.tif"))
+res = rast(file.path(rawdir, "/omni_input/fr1_3_matrix1.tif"))
+
+
+# Check current datatype
+datatype(focal)
+
+# Check that focal_id contains 1:17
+sort(unique(values(focal, na.rm = TRUE)))
+
+focal2 <- resample(
+  focal,
+  res,
+  method = "near"
+)
+
+# Check geometry
+compareGeom(res, focal2, stopOnError = FALSE)
+
+# Check IDs
+freq(focal2)
+
+focal_valid <- mask(
+  focal2,
+  res,
+  maskvalues = NA
+)
+
+# If resistance has zeros that are also invalid:
+focal_valid[res <= 0] <- NA
+
+freq(focal_valid)
+
+# Write as Int16
+writeRaster(
+  focal2,
+  file.path(rawdir, "/omni_input/lynx_nodes_int16.tif"),
+  datatype = "INT2S",
+  NAflag = -9999,
+  overwrite = TRUE
+)
+
+conn = rast(file.path(rawdir, "/omni_input/lynx_nodes_int16.tif"))
+
+write.table(
+  rbind(c("mode", "include"), focal),
+  "selected_connections.txt",
+  sep = "\t",
+  row.names = FALSE,
+  col.names = FALSE,
+  quote = FALSE
+)
+```
+
+Extracting information from Circuitscape outputs and creating cumulative current raster
+
+```{r}
+#| echo: false
+
+# Folder containing Circuitscape outputs
+outdir <- "H:/pl_forest_conn/PL_ForestConnectivity/results/circuitscape"
+
+# Find individual pairwise current maps
+files <- list.files(
+  outdir,
+  pattern = "_curmap_.*\\.tif$",
+  full.names = TRUE
+)
+
+length(files)
+
+basename(files)
+
+pairs <- tibble(
+  file = files,
+  filename = basename(files)
+) |>
+  mutate(
+    ids = str_match(filename, "_curmap_(\\d+)_(\\d+)\\.tif$"),
+    from = as.integer(ids[,2]),
+    to   = as.integer(ids[,3])
+  ) |>
+  select(-ids)
+
+pairs
+
+# Calculate basic current-map summaries for every pair
+summarize_current <- function(f) {
+
+  r <- rast(f)
+
+  tibble(
+    mean_current = global(r, "mean", na.rm = TRUE)[1,1],
+    max_current  = global(r, "max",  na.rm = TRUE)[1,1],
+    sum_current  = global(r, "sum",  na.rm = TRUE)[1,1],
+    n_cells      = global(!is.na(r) & r > 0, "sum", na.rm = TRUE)[1,1]
+  )
+}
+
+#Calculate the area receiving appreciable current. At 100 m resolution, each cell is 0.01 km²
+
+pair_summary <- bind_rows(
+  lapply(pairs$file, summarize_current)
+) |>
+  bind_cols(pairs |> select(from, to, filename), .)
+
+pair_summary
+
+pair_summary <- pair_summary |>
+  mutate(
+    current_area_km2 = n_cells * 0.01
+  )
+
+#Creating a threshold corridor-area measure 
+summarize_current <- function(f) {
+
+  r <- rast(f)
+
+  mx <- global(r, "max", na.rm = TRUE)[1,1]
+
+  n10 <- global(
+    r >= 0.10 * mx,
+    "sum",
+    na.rm = TRUE
+  )[1,1]
+
+  tibble(
+    mean_current = global(r, "mean", na.rm = TRUE)[1,1],
+    max_current  = mx,
+    sum_current  = global(r, "sum", na.rm = TRUE)[1,1],
+    area_10pct_km2 = n10 * prod(res(r)) / 1e6
+  )
+}
+
+#Read all 22 rasters into one SpatRaster
+curmaps <- rast(files)
+
+names(curmaps) <- paste0(
+  "node_", pairs$from,
+  "_", pairs$to
+)
+
+curmaps
+
+#Create cumulative current raster and save it
+cum_current <- sum(curmaps, na.rm = TRUE)
+
+writeRaster(
+  cum_current,
+  file.path(outdir, "lynx_selected_pairs_cumulative.tif"),
+  overwrite = TRUE
+)
+
+# Attach Circuit data results with original connection table
+connections <- read.table(
+  file.path(rawdir, "/omni_input/selected_connections.txt"),
+  skip = 1,
+  col.names = c("from", "to")
+)
+
+pair_summary <- pair_summary |>
+  left_join(connections, by = c("from", "to"))
+```
