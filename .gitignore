@@ -23,6 +23,7 @@
 
 #Other directories
 results/data/raw_data
+results/GpMessages
 
 # produced vignettes
 vignettes/*.html
