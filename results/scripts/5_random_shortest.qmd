@@ -1,0 +1,453 @@
+---
+title: "Randomized Shortest Paths"
+format: html
+editor: visual
+---
+
+## Running Code
+
+When you click the **Render** button a document will be generated that includes both content and the output of embedded code. You can embed code like this:
+
+```{r}
+library(raster)
+library(gdistance)
+library(sp)
+library(here)
+
+# ============================================================
+# FILES
+# ============================================================
+
+new_res   <- "/omni_input/fr1_3_mat1_1k_buf.tif"
+focal_file <- "/omni_input/lynx_nodes_int19.tif"
+pair_file  <- "H:/pl_forest_conn/PL_ForestConnectivity/results/data/raw_data/omni_input/selected_connections19.txt"
+
+out_dir <- "H:/pl_forest_conn/PL_ForestConnectivity/results/data/RSP_1km"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+theta <- 0.1
+
+
+# ============================================================
+# 1. READ RESISTANCE + FOCAL RASTERS
+# ============================================================
+
+res   <- raster(file.path(rawdir, new_res))
+focal <- raster(file.path(rawdir, focal_file))
+
+# Check that focal raster and resistance raster are aligned
+compareRaster(
+  res, focal,
+  extent = TRUE,
+  rowcol = TRUE,
+  crs = TRUE,
+  res = TRUE,
+  stopiffalse = TRUE
+)
+
+# Remove invalid resistance values
+res[res <= 0] <- NA
+
+cat("Raster dimensions:", nrow(res), "x", ncol(res), "\n")
+cat("Total cells:", ncell(res), "\n")
+cat("Valid resistance cells:", freq(!is.na(res), value = 1), "\n")
+
+
+# ============================================================
+# 2. READ EXACT CIRCUITSCAPE PAIRS
+# ============================================================
+
+# Expected Circuitscape format:
+#
+# mode    include
+# 1       2
+# 1       4
+# 2       5
+# ...
+
+first_line <- strsplit(trimws(readLines(pair_file, n = 1)), "\\s+")[[1]]
+
+if (tolower(first_line[1]) != "mode" ||
+    tolower(first_line[2]) != "include") {
+  stop("Pair file does not appear to be a Circuitscape 'mode include' pair list.")
+}
+
+pairs <- read.table(
+  pair_file,
+  skip = 1,
+  header = FALSE,
+  stringsAsFactors = FALSE
+)
+
+pairs <- pairs[, 1:2]
+names(pairs) <- c("from", "to")
+
+pairs$from <- as.integer(pairs$from)
+pairs$to   <- as.integer(pairs$to)
+
+cat("Number of RSP pairs:", nrow(pairs), "\n")
+print(pairs)
+
+
+# ============================================================
+# 3. GET COORDINATES OF THE 19 FOCAL NODES
+# ============================================================
+
+fv <- getValues(focal)
+
+node_ids <- sort(unique(fv[!is.na(fv) & fv > 0]))
+
+nodes <- do.call(
+  rbind,
+  lapply(node_ids, function(id) {
+
+    cells <- which(fv == id)
+
+    if (length(cells) == 0)
+      stop("Focal node ", id, " not found.")
+
+    # For point focal rasters this will normally be one cell.
+    # If >1 cell exists, use mean cell-center coordinate.
+    xy <- xyFromCell(focal, cells)
+
+    data.frame(
+      id = id,
+      x = mean(xy[,1]),
+      y = mean(xy[,2])
+    )
+  })
+)
+
+print(nodes)
+
+
+# Check every pair ID exists in focal raster
+pair_ids <- sort(unique(c(pairs$from, pairs$to)))
+
+if (!all(pair_ids %in% nodes$id)) {
+  stop(
+    "These pair IDs are missing from focal raster: ",
+    paste(setdiff(pair_ids, nodes$id), collapse = ", ")
+  )
+}
+
+
+# ============================================================
+# 4. CREATE RSP TRANSITION MATRIX
+# ============================================================
+
+cat("\nBuilding full-extent transition matrix...\n")
+
+tr <- transition(
+  res,
+  transitionFunction = function(x) {
+
+    r <- mean(x)
+
+    # Resistance -> conductance
+    pmin(50000 / (r + 0.1), 1e6)
+  },
+  directions = 8,
+  symm = TRUE
+)
+
+cat("Applying geographic/diagonal correction...\n")
+
+tr <- geoCorrection(
+  tr,
+  type = "c",
+  multpl = FALSE,
+  scl = FALSE
+)
+
+# Optional but useful: save matrix so it does not need rebuilding
+saveRDS(
+  tr,
+  file.path(out_dir, "transition_1km_full_extent.rds")
+)
+
+cat("Transition matrix complete.\n")
+
+
+# ============================================================
+# 5. INITIALIZE CUMULATIVE RSP RASTER
+# ============================================================
+
+rsp_sum <- raster(res)
+rsp_sum[] <- 0
+
+# Keep original barriers as NA
+rsp_sum[is.na(res)] <- NA
+
+
+# ============================================================
+# 6. RUN THE 22 PAIRS
+# ============================================================
+
+theta_name <- gsub("\\.", "p", as.character(theta))
+
+for (i in seq_len(nrow(pairs))) {
+
+  from_id <- pairs$from[i]
+  to_id   <- pairs$to[i]
+
+  cat(
+    "\nPair", i, "of", nrow(pairs),
+    ": node", from_id, "->", to_id, "\n"
+  )
+
+  from_xy <- as.matrix(
+    nodes[nodes$id == from_id, c("x", "y")]
+  )
+
+  to_xy <- as.matrix(
+    nodes[nodes$id == to_id, c("x", "y")]
+  )
+
+  # ----------------------------------------------------------
+  # Randomized shortest path
+  # ----------------------------------------------------------
+
+  rsp <- passage(
+    tr,
+    origin = from_xy,
+    goal = to_xy,
+    theta = theta,
+    totalNet = "net",
+    output = "RasterLayer"
+  )
+
+  # ----------------------------------------------------------
+  # Save individual pair
+  # ----------------------------------------------------------
+
+  outfile <- file.path(
+    out_dir,
+    sprintf(
+      "rsp_%02d_%02d_theta%s.tif",
+      from_id,
+      to_id,
+      theta_name
+    )
+  )
+
+  writeRaster(
+    rsp,
+    outfile,
+    datatype = "FLT4S",
+    NAflag = -9999,
+    options = "COMPRESS=LZW",
+    overwrite = TRUE
+  )
+
+  # ----------------------------------------------------------
+  # Add pair to cumulative RSP
+  # ----------------------------------------------------------
+
+  rv <- getValues(rsp)
+  rv[is.na(rv)] <- 0
+
+  current <- getValues(rsp_sum)
+
+  valid <- !is.na(current)
+  current[valid] <- current[valid] + rv[valid]
+
+  rsp_sum[] <- current
+
+  rm(rsp, rv, current)
+  gc()
+}
+
+
+# ============================================================
+# 7. SAVE CUMULATIVE RSP
+# ============================================================
+
+writeRaster(
+  rsp_sum,
+  file.path(
+    out_dir,
+    paste0("rsp_cumulative_22pairs_theta", theta_name, ".tif")
+  ),
+  datatype = "FLT4S",
+  NAflag = -9999,
+  options = "COMPRESS=LZW",
+  overwrite = TRUE
+)
+
+cat("\nFinished all RSP pairs.\n")
+```
+
+Same thing but running in parallel.
+
+```{r}
+#| echo: false
+library(raster)
+library(gdistance)
+library(future)
+library(future.apply)
+
+# ============================================================
+# SETTINGS
+# ============================================================
+
+theta <- 0.05
+n_workers <- 4
+
+plan(multisession, workers = n_workers)
+
+theta_name <- gsub("\\.", "p", as.character(theta))
+
+
+# ============================================================
+# BUILD FULL-EXTENT TRANSITION MATRIX ONCE
+# ============================================================
+
+tr <- transition(
+  res,
+  transitionFunction = function(x) {
+
+    r <- mean(x)
+
+    # Resistance -> conductance
+    pmin(50000 / (r + 0.1), 1e6)
+  },
+  directions = 8,
+  symm = TRUE
+)
+
+tr <- geoCorrection(
+  tr,
+  type = "c",
+  multpl = FALSE,
+  scl = FALSE
+)
+
+
+# ============================================================
+# RUN PAIRS IN PARALLEL
+# ============================================================
+
+results <- future_lapply(
+  seq_len(nrow(pairs)),
+  function(i) {
+
+    from_id <- pairs$from[i]
+    to_id   <- pairs$to[i]
+
+    cat(
+      "Running pair", i, "of", nrow(pairs),
+      ":", from_id, "->", to_id, "\n"
+    )
+
+    from_xy <- as.matrix(
+      nodes[nodes$id == from_id, c("x", "y")]
+    )
+
+    to_xy <- as.matrix(
+      nodes[nodes$id == to_id, c("x", "y")]
+    )
+
+    rsp <- passage(
+      tr,
+      origin = from_xy,
+      goal = to_xy,
+      theta = theta,
+      totalNet = "net",
+      output = "RasterLayer"
+    )
+
+    outfile <- file.path(
+      out_dir,
+      sprintf(
+        "rsp_%02d_%02d_theta%s.tif",
+        from_id,
+        to_id,
+        theta_name
+      )
+    )
+
+    writeRaster(
+      rsp,
+      outfile,
+      datatype = "FLT4S",
+      NAflag = -9999,
+      options = "COMPRESS=LZW",
+      overwrite = TRUE
+    )
+
+    # Diagnostics
+    maxval <- cellStats(rsp, max, na.rm = TRUE)
+
+    data.frame(
+      pair = i,
+      from = from_id,
+      to = to_id,
+      max_rsp = maxval,
+      success = is.finite(maxval) && maxval > 0,
+      file = outfile
+    )
+  },
+  future.seed = TRUE
+)
+
+
+# ============================================================
+# COMBINE DIAGNOSTICS
+# ============================================================
+
+results_df <- do.call(rbind, results)
+
+print(results_df)
+
+write.csv(
+  results_df,
+  file.path(out_dir, "RSP_pair_results.csv"),
+  row.names = FALSE
+)
+
+
+# ============================================================
+# SUM SUCCESSFUL PAIR RASTERS
+# ============================================================
+
+good_files <- results_df$file[results_df$success]
+
+rsp_stack <- stack(good_files)
+
+rsp_sum <- calc(
+  rsp_stack,
+  fun = sum,
+  na.rm = TRUE
+)
+
+# Restore original NA mask
+rsp_sum[is.na(res)] <- NA
+
+writeRaster(
+  rsp_sum,
+  file.path(
+    out_dir,
+    paste0(
+      "rsp_cumulative_",
+      length(good_files),
+      "pairs_theta",
+      theta_name,
+      ".tif"
+    )
+  ),
+  datatype = "FLT4S",
+  NAflag = -9999,
+  options = "COMPRESS=LZW",
+  overwrite = TRUE
+)
+
+
+# ============================================================
+# SHUT DOWN WORKERS
+# ============================================================
+
+plan(sequential)
+```
+
+The `echo: false` option disables the printing of code (only output is displayed).

@@ -16,8 +16,8 @@ library(dplyr)
 library(stringr)
 
 connections = read_csv(file.path(rawdir, "/omni_input/node_pairs.csv"))
-focal = rast(file.path(rawdir, "/omni_input/lynx_nodes.tif"))
-res = rast(file.path(rawdir, "/omni_input/fr1_3_matrix1.tif"))
+focal = rast(file.path(rawdir, "omni_input/lynx_ptnodes_19.tif"))
+res = rast(file.path(rawdir, "omni_input/fr1_3_mat1_1k_buf.tif"))
 
 
 # Check current datatype
@@ -52,17 +52,17 @@ freq(focal_valid)
 # Write as Int16
 writeRaster(
   focal2,
-  file.path(rawdir, "/omni_input/lynx_nodes_int16.tif"),
+  file.path(rawdir, "/omni_input/lynx_nodes_int19.tif"),
   datatype = "INT2S",
   NAflag = -9999,
   overwrite = TRUE
 )
 
-conn = rast(file.path(rawdir, "/omni_input/lynx_nodes_int16.tif"))
+conn = rast(file.path(rawdir, "/omni_input/lynx_nodes_int19.tif"))
 
 write.table(
-  rbind(c("mode", "include"), focal),
-  "selected_connections.txt",
+  rbind(c("mode", "include"), connections),
+  "selected_connections19.txt",
   sep = "\t",
   row.names = FALSE,
   col.names = FALSE,
@@ -178,4 +178,36 @@ connections <- read.table(
 
 pair_summary <- pair_summary |>
   left_join(connections, by = c("from", "to"))
+```
+
+```{r}
+
+resist1k = rast("./results/data/processed/resist/fr1_3_mat1_1k.tif")
+nodes1k = resample(nodes, resist1k, method = "near")
+
+null_resist = ifel(!is.na(resist1k) & resist1k > 0, 1, NA)
+
+writeRaster(null_resist, "./results/data/processed/resist/lynx_nullresist_1k.tif", datatype = "FLT4S", NAflag = -9999, overwrite = TRUE)
+
+
+ptcum_current = terra::rast("H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/circuitscape/lynx_pairwise_17_3_cum_curmap.tif")
+ptnull_current = rast("H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/circuitscape/lynx_pairwise_null_cum_curmap.tif")
+normpt_current = ptcum_current / ptnull_current
+normpt_current = ifel(!is.na(ptnull_current) & ptnull_current > 1e-12, 
+                        ptcum_current / ptnull_current, 
+                        NA)
+
+polycum_current = terra::rast("H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/circuitscape/lynx_pairwise_17_poly1k_cum_curmap.tif")
+polynull_current = rast("H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/circuitscape/lynx_pairwise_null_poly1k_cum_curmap.tif")
+
+normpoly_current = polycum_current / polynull_current
+
+normpoly_current = ifel(!is.na(polynull_current) & polynull_current > 1e-12, 
+                        polycum_current / polynull_current, 
+                        NA)
+writeRaster(normpt_current, "H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/circuitscape/lynx_pt_normcum_1k.tif", datatype = "FLT4S", NAflag = -9999, overwrite = TRUE)
+
+writeRaster(normpoly_current, "H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/circuitscape/lynx_poly_normcum_1k.tif", overwrite = TRUE)
+
+log2_polynorm = log2(normpoly_current)
 ```
