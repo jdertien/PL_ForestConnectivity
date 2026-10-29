@@ -9,10 +9,14 @@ editor: visual
 When you click the **Render** button a document will be generated that includes both content and the output of embedded code. You can embed code like this:
 
 ```{r}
+#| echo: false
+#| 
 library(raster)
 library(gdistance)
 library(sp)
 library(here)
+library(future)
+library(future.apply)
 
 # ============================================================
 # FILES
@@ -284,8 +288,7 @@ Same thing but running in parallel.
 #| echo: false
 library(raster)
 library(gdistance)
-library(future)
-library(future.apply)
+
 
 # ============================================================
 # SETTINGS
@@ -298,6 +301,8 @@ plan(multisession, workers = n_workers)
 
 theta_name <- gsub("\\.", "p", as.character(theta))
 
+handlers(global = TRUE)
+handlers("txtprogressbar")
 
 # ============================================================
 # BUILD FULL-EXTENT TRANSITION MATRIX ONCE
@@ -327,7 +332,10 @@ tr <- geoCorrection(
 # ============================================================
 # RUN PAIRS IN PARALLEL
 # ============================================================
+with_progress({
 
+  p <- progressor(along = seq_len(nrow(pairs)))
+  
 results <- future_lapply(
   seq_len(nrow(pairs)),
   function(i) {
@@ -379,18 +387,27 @@ results <- future_lapply(
     # Diagnostics
     maxval <- cellStats(rsp, max, na.rm = TRUE)
 
-    data.frame(
-      pair = i,
-      from = from_id,
-      to = to_id,
-      max_rsp = maxval,
-      success = is.finite(maxval) && maxval > 0,
-      file = outfile
-    )
-  },
-  future.seed = TRUE
-)
+ # Update progress when pair finishes
+      p(
+        message = sprintf(
+          "Finished pair %d/%d: %d -> %d",
+          i, nrow(pairs), from_id, to_id
+        )
+      )
 
+      data.frame(
+        pair = i,
+        from = from_id,
+        to = to_id,
+        max_rsp = maxval,
+        success = is.finite(maxval) && maxval > 0,
+        file = outfile
+      )
+    },
+
+    future.seed = TRUE
+  )
+})
 
 # ============================================================
 # COMBINE DIAGNOSTICS
