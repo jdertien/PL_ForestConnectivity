@@ -92,7 +92,7 @@ forest_joined = forest_joined %>%
 forest_joined = forest_joined |>
   select(!(fid))
 
-st_write(forest_joined, file.path(rawdir, "pl_forestjoined.gpkg"), append = FALSE)
+st_write(forest_joined, file.path(rawdir, "pl_forestjoined.shp"), append = FALSE)
 
 
 #Identify the number of NA values 
@@ -169,13 +169,13 @@ drop_fields = c(
   "site_class_1", "jpt_income", "income", "WYB_MOR_LN"
 )
 
-forest_res = forest_edit |>
+forest_edit = forest_joined |>
    dplyr::select(
     -dplyr::any_of(drop_fields),
-    -dplyr::matches("^(target_|bhd_|volume_|masa_domni)", ignore.case = TRUE)
+    -dplyr::matches("^(target_|bhd_|volume_|masa_domni|part_cd_ct_3|a__nm)", ignore.case = TRUE)
   )
 
-st_write(forest_edit, file.path(rawdir, "pl_forest_edit.gpkg"), append = FALSE)
+st_write(forest_edit, file.path(rawdir, "pl_forest_edit.shp"), append = FALSE)
 
 ```
 

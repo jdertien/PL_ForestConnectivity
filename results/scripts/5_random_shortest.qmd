@@ -17,6 +17,7 @@ library(sp)
 library(here)
 library(future)
 library(future.apply)
+library(tidyterra)
 
 # ============================================================
 # FILES
@@ -282,12 +283,13 @@ writeRaster(
 cat("\nFinished all RSP pairs.\n")
 ```
 
-Same thing but running in parallel.
+Repeated code but running the RSP calcuations in parallel.
 
 ```{r}
 #| echo: false
 library(raster)
 library(gdistance)
+library(dplyr)
 
 
 # ============================================================
@@ -467,4 +469,377 @@ writeRaster(
 plan(sequential)
 ```
 
-The `echo: false` option disables the printing of code (only output is displayed).
+Full extraction of outside forest parcels without separation of current or potential source patches.
+
+```{r}
+
+#| echo: false
+
+library(terra)
+library(sf)
+library(dplyr)
+
+# ------------------------------------------------------------
+# 1. Read data
+# ------------------------------------------------------------
+rawdir = here("results","data", "raw_data")
+rsp = rast(file.path(out_dir, "rsp_cumulative_theta0p05_100m2_plprj.tif"))
+forest = vect(file.path(rawdir, "bdl_g_subarea_2023.gpkg"))
+
+
+rsp <- clamp(rsp, 0, 1, values = TRUE)
+# ------------------------------------------------------------
+# 2. Threshold RSP
+#    Everything below 0.01 becomes NA
+# ------------------------------------------------------------
+
+rsp_thr <- rsp
+rsp_thr[rsp_thr < 0.001] <- NA
+
+
+# ------------------------------------------------------------
+# 3. Convert thresholded corridor footprint to polygons
+#    Dissolve into corridor area
+# ------------------------------------------------------------
+
+corridor_mask <- !is.na(rsp_thr)
+
+corridor_poly <- as.polygons(
+  corridor_mask,
+  dissolve = TRUE,
+  values = FALSE
+)
+
+# Optional: remove any tiny artifacts if needed
+corridor_poly <- makeValid(corridor_poly)
+
+
+# ------------------------------------------------------------
+# 4. Filter forest polygons to only those intersecting corridor
+# ------------------------------------------------------------
+
+forest_v <- vect(forest)
+
+rsp_forest <- mask(
+    rsp,
+    forest_v)
+
+
+rsp_frst_clip = mask(rsp_frsthr, core, inverse = TRUE)
+
+plot(rsp_frst_clip)
+
+
+writeRaster(rsp_frsthr, "H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/lynx_output/full_forest_rsp_2180.tif")
+
+writeRaster(rsp_frst_clip, "H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/lynx_output/outside_forest_rsp_2180.tif")
+
+
+hits <- relate(
+  forest,
+  corridor_poly,
+  relation = "intersects"
+)
+hits_any <- rowSums(hits) > 0
+forest_corr <- forest_v[hits_any, ]
+
+cat(
+  "Original polygons:", nrow(forest_v), "\n",
+  "Corridor polygons:", nrow(forest_corr), "\n"
+)
+
+
+# ------------------------------------------------------------
+# 5. Extract RSP values only to intersecting polygons
+# ------------------------------------------------------------
+
+rsp_stats <- extract(
+  rsp_thr,
+  forest_corr,
+  fun = mean,
+  na.rm = TRUE
+)
+
+# Add mean RSP value back to polygons
+forest_corr$RSP_mean <- rsp_stats[, 2]
+
+
+# ------------------------------------------------------------
+# 6. Optional additional statistics
+# ------------------------------------------------------------
+
+rsp_max <- extract(
+  rsp_thr,
+  forest_corr,
+  fun = max,
+  na.rm = TRUE
+)
+
+forest_corr$RSP_max <- rsp_max[, 2]
+
+
+# ------------------------------------------------------------
+# 7. Save
+# ------------------------------------------------------------
+
+writeVector(
+  forest_corr,
+  "forest_RSP_corridor_patches.gpkg",
+  overwrite = TRUE
+)
+
+
+```
+
+Alternative option for RSP classification
+
+```{r}
+
+rsp = rast(file.path(out_dir, "rsp_cumulative_theta0p05_100m2_plprj.tif"))
+forest = vect(file.path(rawdir, "bdl_g_subarea_2023.gpkg"))
+
+rsp_files <- list.files(
+  out_dir,
+  pattern = "^rsp_.*theta0p05\\.tif$",
+  full.names = TRUE
+)
+rsp_files = rsp_files[1:27]
+
+rsp <- clamp(rsp, 0, 1, values = TRUE)
+
+rsp_thr <- rsp
+rsp_thr[rsp_thr < 0.001] <- NA
+
+# Binary corridor footprint
+corr_bin <- ifel(!is.na(rsp_thr), 1, NA)
+
+# ------------------------------------------------------------
+# 2. Give each continuous corridor its own ID
+# ------------------------------------------------------------
+corr_id <- patches(
+  corr_bin,
+  directions = 8
+)
+
+full_source = vect("H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/lynx_output/lynx_final/full_source_forest_2180.shp")
+
+source = full_source[full_source$Current_Pr == 1, ]
+potential = full_source[full_source$Current_Pr == 0, ]
+
+
+source_r <- rasterize(source,
+  rsp,
+  field = "gridcode",
+  background = NA
+)
+
+potential_r <- rasterize(potential,
+  rsp,
+  field = "gridcode",
+  background = NA
+)
+
+
+# template
+template <- rast(rsp_files[1])
+
+# corridor ID raster
+corr_id <- template
+values(corr_id) <- NA
+
+for (i in seq_along(rsp_files)) {
+
+  r <- rast(rsp_files[i])
+
+  # cap and threshold
+  r <- clamp(r, 0, 1, values = TRUE)
+  m <- r >= 0.01
+
+  # assign corridor ID where this corridor occurs
+  # only fill cells that are still NA
+  corr_id <- ifel(
+    m & is.na(corr_id),
+    i,
+    corr_id
+  )
+}
+
+source_touch <- logical(length(rsp_files))
+
+for (i in seq_along(rsp_files)) {
+
+  r <- rast(rsp_files[i])
+
+  # RSP files have missing CRS metadata
+  crs(r) <- "EPSG:3035"
+
+  # threshold
+  r <- clamp(r, 0, 1, values = TRUE)
+  r[r < 0.01] <- NA
+
+  # project source raster to this RSP grid
+  sr <- project(
+    source_r,
+    r,
+    method = "near"
+  )
+
+  # source raster has IDs 1-17, so any non-NA value = source patch
+  overlap <- !is.na(r) & !is.na(sr)
+
+  source_touch[i] <- global(
+    overlap,
+    "max",
+    na.rm = TRUE
+  )[1,1] == 1
+}
+
+source_ids <- vector("list", length(rsp_files))
+
+for (i in seq_along(rsp_files)) {
+
+  r <- rast(rsp_files[i])
+  crs(r) <- "EPSG:3035"
+
+  r <- clamp(r, 0, 1, values = TRUE)
+  r[r < 0.01] <- NA
+
+  sr <- project(source_r, r, method = "near")
+
+  vals <- values(mask(sr, r))
+
+  source_ids[[i]] <- sort(unique(vals[!is.na(vals)]))
+}
+
+source_3035 <- project(
+    source_r,
+    r, method = "near")
+
+potential_3035 = project(
+  potential_r, 
+  r, method = "near")
+
+rsp_stack <- rast(rsp_files)
+
+# Assign correct CRS metadata
+crs(rsp_stack) <- "EPSG:3035"
+
+# Cap values >1 and remove values <0.01
+rsp_stack <- clamp(rsp_stack, 0, 1, values = TRUE)
+rsp_stack[rsp_stack < 0.001] <- NA
+
+
+# ============================================================
+# 2. CHECK SOURCE CLASSIFICATION
+# ============================================================
+
+length(source_touch)
+nlyr(rsp_stack)
+
+# These should both be 27
+
+which(source_touch)      # corridors touching known source patches
+which(!source_touch)     # potential-only corridors
+
+# ============================================================
+# 3. COMBINE SOURCE-CONNECTED CORRIDORS
+# ============================================================
+
+source_corr <- app(
+  rsp_stack[[which(source_touch)]],
+  max,
+  na.rm = TRUE
+)
+
+# app(..., na.rm=TRUE) may produce -Inf where everything was NA
+source_corr[!is.finite(source_corr)] <- NA
+
+
+# ============================================================
+# 4. COMBINE POTENTIAL-ONLY CORRIDORS
+# ============================================================
+
+potential_corr <- app(
+  rsp_stack[[which(!source_touch)]],
+  max,
+  na.rm = TRUE
+)
+
+potential_corr[!is.finite(potential_corr)] <- NA
+
+# ============================================================
+# 5. REMOVE OVERLAP FROM POTENTIAL-ONLY CLASS
+#
+# If a pixel belongs to BOTH classes, source-connected wins
+# ============================================================
+
+potential_corr <- mask(
+  potential_corr,
+  source_corr,
+  inverse = TRUE
+)
+
+# Keep RSP pixels only where forest polygons occur
+rsp_forest <- mask(
+  rsp,
+  forest
+)
+
+forest_mask <- ifel(!is.na(rsp_forest), 1, NA)
+forest_mask_3035 <- project(
+  forest_mask,
+  "EPSG:3035",
+  method = "near",
+  res = 100
+)
+massif_mask <- ifel(
+  !is.na(source_3035) | !is.na(potential_3035),
+  1,
+  NA
+)
+
+source_corr_resamp = resample(source_corr, forest_mask_3035, method = "bilinear")
+potential_corr_resamp = resample(potential_corr, forest_mask_3035, method = "bilinear")
+massif_mask = resample(massif_mask, forest_mask_3035, method = "near")
+
+source_forest <- mask(
+  source_corr_resamp,
+  forest_mask_3035
+)
+
+potential_forest <- mask(
+  potential_corr_resamp,
+  forest_mask_3035
+)
+
+source_corridor_only <- mask(
+  source_forest,
+  massif_mask,
+  inverse = TRUE
+)
+
+potential_corridor_only <- mask(
+  potential_forest,
+  massif_mask,
+  inverse = TRUE
+)
+
+plot(potential_corridor_only)
+
+
+writeRaster(
+  source_corridor_only,
+  "H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/lynx_output/lynx_final/forestcorr_source_connected.tif",
+  overwrite = TRUE
+)
+
+writeRaster(
+  potential_corridor_only,
+  "H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/lynx_output/lynx_final/forestcorr_potential_connected.tif",
+  overwrite = TRUE
+)
+
+```
+
+### Scratch
+

@@ -211,3 +211,20 @@ writeRaster(normpoly_current, "H:/pl_forest_conn/PL_ForestConnectivity/results/d
 
 log2_polynorm = log2(normpoly_current)
 ```
+
+```{r}
+res = rast(res)
+null_resist = ifel(!is.na(res) & res > 0, 1, NA)
+
+writeRaster(null_resist, "H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/resist/lynx_buffnullresist_1k.tif", datatype = "FLT4S", NAflag = -9999, overwrite = TRUE)
+
+ptcum_current = terra::rast("H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/circuitscape/lynx_pairwise_19_1_cum_curmap.tif")
+ptnull_current = rast("H:/pl_forest_conn/PL_ForestConnectivity/results/data/processed/circuitscape/lynx_nullpairwise_19_1_cum_curmap.tif")
+
+normpt_current = ifel(!is.na(ptnull_current) & ptnull_current > 1e-12, 
+                        ptcum_current / ptnull_current, 
+                        NA)
+
+
+```
+
